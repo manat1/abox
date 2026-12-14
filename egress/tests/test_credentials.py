@@ -135,7 +135,7 @@ def test_recreate_proxy_reports_failure(monkeypatch):
         fail_run,
     )
 
-    with pytest.raises(credentialctl.ProxyRestartError, match="recreate-proxy.*fehlgeschlagen"):
+    with pytest.raises(credentialctl.ProxyRestartError, match="recreate-proxy.*failed"):
         credentialctl._recreate_proxy()
 
 
@@ -169,11 +169,11 @@ def test_box_save_refuses_foreign_profile_and_clients(monkeypatch, tmp_path):
     credentialctl.save_profile(tmp_path, "api.example.com", ["box2.claude"], [], {"cookie": "x=1"})
     monkeypatch.setattr(credentialctl, "_read_request",
                         lambda: "curl https://api.example.com/ -H 'Authorization: Bearer t'")
-    with pytest.raises(ValueError, match="nicht \\(nur\\) zur Box box1"):
+    with pytest.raises(ValueError, match="does not belong \\(only\\) to box box1"):
         credentialctl._save_interactive(tmp_path, "box1", ["box1.claude"])
     monkeypatch.setattr(credentialctl, "_read_request",
                         lambda: "curl https://new.example.com/ -H 'Authorization: Bearer t'")
-    with pytest.raises(ValueError, match="nur für Identitäten der Box box1"):
+    with pytest.raises(ValueError, match="Only identities of box box1"):
         credentialctl._save_interactive(tmp_path, "box1", ["box2.claude"])
 
 
@@ -184,7 +184,7 @@ def test_box_save_and_remove(monkeypatch, tmp_path):
     monkeypatch.setattr(credentialctl, "_recreate_proxy", lambda: None)
     credentialctl._save_interactive(tmp_path, "box1", ["box1.claude"])
     assert credentialctl.box_profiles(tmp_path, "box1")["api.example.com"]["clients"] == ["box1.claude"]
-    with pytest.raises(ValueError, match="Box box2"):
+    with pytest.raises(ValueError, match="of box box2"):
         credentialctl._remove(tmp_path, "api.example.com", "box2")
     credentialctl._remove(tmp_path, "api.example.com", "box1")
     assert credentialctl.box_profiles(tmp_path, "box1") == {}
