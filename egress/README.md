@@ -1,179 +1,178 @@
 # egress-proxy (abox)
 
-Teil von [abox](../README.md). Dieses Dokument erklärt, wie Proxy, Policies, Credentials und Git-Broker
-funktionieren; im Alltag bedient man sie mit `abox` (`abox proxy setup`, `abox policy --box <box>`, `abox cred add --box <box>`,
-`abox logs`, `abox proxy update`). Die `just`-Befehle gelten im Ordner `egress/` und sind für die Entwicklung
-und Sonderfälle ([Entwicklung](#entwicklung-egressjustfile)).
+Part of [abox](../README.md). This document explains how the proxy, policies, credentials and git brokers work;
+day to day you use them through `abox` (`abox proxy setup`, `abox policy --box <box>`, `abox cred add --box <box>`,
+`abox logs`, `abox proxy update`). The `just` commands run in the folder `egress/` and are for development and
+special cases ([Development](#development-egressjustfile)).
 
-Egress-Proxy für Agent-VMs auf Basis von [mitmproxy](https://mitmproxy.org) mit TLS-Interception
-über eine eigene Root-CA. Jede VM authentisiert sich per `Proxy-Authorization`. Policies greifen auf
-**Client/Gruppe, Domain, Port, Methode, URL-Pfad, Query-Parameter, Header und JSON-Werte im Body**.
+Egress proxy for agent VMs based on [mitmproxy](https://mitmproxy.org), with TLS interception through its own
+root CA. Every VM authenticates with `Proxy-Authorization`. Policies match on **client/group, domain, port,
+method, URL path, query parameters, headers and JSON values in the body**.
 
 ```text
-VM (HTTPS_PROXY=http://<vm>:<token>@proxy:8888, vertraut der Root-CA)
+VM (HTTPS_PROXY=http://<vm>:<token>@proxy:8888, trusts the root CA)
   │  CONNECT host:443 + Proxy-Authorization
   ▼
 mitmproxy (egress_addon.py)
-  1. Auth:       Client + Token (sha256-Hash) [+ optional Quell-CIDR]   → sonst 407
-  2. CONNECT:    Client/Gruppe + Host + Port vorprüfen                  → sonst 403 (keine TLS-Interception)
-  3. TLS:        Zertifikat vom Intermediate signiert; SNI muss zum CONNECT-Ziel passen
-                 (Ausnahme: Passthrough-Regeln ohne Inspektion)
-  4. Request:    Methode, Pfad, Query, Header, JSON-Body → erste passende Regel entscheidet → 403 + Audit-Log
+  1. Auth:       client + token (sha256 hash) [+ optional source CIDR]  → else 407
+  2. CONNECT:    pre-check client/group + host + port                   → else 403 (no TLS interception)
+  3. TLS:        certificate signed by the intermediate; SNI must match the CONNECT target
+                 (exception: passthrough rules without inspection)
+  4. Request:    method, path, query, headers, JSON body → first matching rule decides → 403 + audit log
   ▼
-Upstream-Proxy (optional, z. B. host.containers.internal:3128) → Internet
+upstream proxy (optional, e.g. host.containers.internal:3128) → Internet
 ```
 
-## Struktur
+## Structure
 
-| Pfad | Inhalt |
+| Path | Content |
 | --- | --- |
-| [compose.yaml](compose.yaml) | mitmproxy- und Broker-Container (read-only, ohne Capabilities, unprivilegierter User); Mounts: [../docs/development.md](../docs/development.md#container) |
-| [proxy/egress_addon.py](proxy/egress_addon.py) | mitmproxy-Addon: Auth, Policy-Durchsetzung, Audit-Log, Hot-Reload |
-| [proxy/policy_engine.py](proxy/policy_engine.py) | Policy-Engine (ohne mitmproxy-Abhängigkeit, testbar) |
-| [proxy/policyctl.py](proxy/policyctl.py) | CLI: Clients anlegen/rotieren/löschen, Policy prüfen, Requests evaluieren |
-| [proxy/entrypoint.sh](proxy/entrypoint.sh) | Startet `mitmdump` (Upstream-Modus, CA-Bundle, sichere Defaults) |
-| [../policy/policy.yaml](../policy/policy.yaml) | Einstieg: globale Regeln (Guards, VM-Provisionierung, alle Agents), Liste der Regeldateien (`include`), Referenz im Kopfkommentar |
-| `../policy/policy-docker.yaml`, `policy-agent-<agent>.yaml` | Docker-Daemons bzw. ein Agent-Typ in allen Boxen (auf die Gruppe beschränkt) |
-| [../policy/examples/](../policy/examples/) | Vorlagen: `brokers.conf` und Git-Policies (`abox proxy setup` kopiert sie nach `$ABOX_HOME/git/`), `clients.yaml` |
-| [scripts/init-ca.sh](scripts/init-ca.sh) | Root-CA + Intermediate-CA erzeugen |
-| [git-broker/](git-broker/) | Git-over-SSH-Broker (OpenSSH mit erzwungenem Befehl), eine Instanz pro Zeile in `brokers.conf` ([brokers.sh](git-broker/brokers.sh) erzeugt die Compose-Dienste) |
-| [mcp-lab/](mcp-lab/) | MCP-Lab: Entrypoint des MCP Inspectors (Proxy-Identität) und TCP-Relay für den Browser |
-| `$ABOX_HOME/policy/<name>.yaml` | eigene Regeln für alle Boxen (ohne Scope; z. B. Recherche-Hosts, MCP-Lab mit `groups: [abox-mcp-lab]`) |
-| `$ABOX_HOME/boxes/<box>/policy.yaml` | Regeln, die nur für eine Box gelten (auf deren Identitäten beschränkt; `abox policy --box <box>`) |
-| `$ABOX_HOME/git/brokers.conf` | Git-Broker: Name, Upstream, Listen-Port, Policy-Datei (eine Zeile pro Broker) |
-| `$ABOX_HOME/git/<policy>.yaml` | Git-Regeln pro Broker-Instanz: Client/Gruppe × Repo × fetch/push (Dateiname aus `brokers.conf`) |
-| `$ABOX_HOME/ca/` | Firmen-CAs, denen Proxy und Broker upstream vertrauen (z. B. wenn der Firmenproxy selbst TLS aufbricht) |
-| `$ABOX_HOME/egress.env` | Einstellungen (aus [.env.example](.env.example)): Upstream-Proxy, Ports, `POLICY_*` |
-| `$ABOX_STATE/clients/clients.yaml` | VM-Identitäten: Token-Hashes, Gruppen, Git-Keys |
-| `$ABOX_STATE/credentials/` | Credential-Profile (`abox cred add`) |
-| `$ABOX_STATE/secrets/egress/pki/` | Generierte CA-Dateien |
-| `$ABOX_STATE/secrets/egress/git-broker/` | Host-Key des Brokers (gilt für alle Instanzen) |
-| `$ABOX_STATE/secrets/egress/git-broker-<name>/` | Upstream-Key und gepinnte Upstream-Host-Keys einer Broker-Instanz |
-| `$ABOX_STATE/compose.brokers.yaml` | Compose-Dienste der Broker, bei jedem `just`-Aufruf aus `brokers.conf` erzeugt (nicht bearbeiten) |
-| `$ABOX_STATE/secrets/egress/mcp-lab/` | Proxy-Token der Identität `mcp-lab.inspector` |
-| `$ABOX_STATE/logs/` | Logdateien von Proxy und Brokern |
+| [compose.yaml](compose.yaml) | mitmproxy and MCP lab containers (read-only, no capabilities, unprivileged user); mounts: [../docs/development.md](../docs/development.md#containers) |
+| [proxy/egress_addon.py](proxy/egress_addon.py) | mitmproxy add-on: auth, policy enforcement, audit log, hot reload |
+| [proxy/policy_engine.py](proxy/policy_engine.py) | policy engine (no mitmproxy dependency, testable) |
+| [proxy/policyctl.py](proxy/policyctl.py) | CLI: create/rotate/delete clients, check the policy, evaluate requests |
+| [proxy/entrypoint.sh](proxy/entrypoint.sh) | starts `mitmdump` (upstream mode, CA bundle, safe defaults) |
+| [../policy/policy.yaml](../policy/policy.yaml) | entry point: global rules (guards, VM provisioning, all agents), list of rule files (`include`), reference in the header comment |
+| `../policy/policy-docker.yaml`, `policy-agent-<agent>.yaml` | Docker daemons or one agent type in all boxes (restricted to the group) |
+| [../policy/examples/](../policy/examples/) | templates: `brokers.conf` and git policies (`abox proxy setup` copies them to `$ABOX_HOME/git/`), `clients.yaml` |
+| [scripts/init-ca.sh](scripts/init-ca.sh) | creates the root CA + intermediate CA |
+| [git-broker/](git-broker/) | Git-over-SSH broker (OpenSSH with a forced command), one instance per line of `brokers.conf` ([brokers.sh](git-broker/brokers.sh) generates the Compose services) |
+| [mcp-lab/](mcp-lab/) | MCP lab: entrypoint of the MCP Inspector (proxy identity) and TCP relay for the browser |
+| `$ABOX_HOME/policy/<name>.yaml` | own rules for all boxes (no scope; e.g. research hosts, MCP lab with `groups: [abox-mcp-lab]`) |
+| `$ABOX_HOME/boxes/<box>/policy.yaml` | rules for one box only (restricted to its identities; `abox policy --box <box>`) |
+| `$ABOX_HOME/git/brokers.conf` | git brokers: name, upstream, listen port, policy file (one line per broker) |
+| `$ABOX_HOME/git/<policy>.yaml` | git rules per broker instance: client/group × repo × fetch/push (file name from `brokers.conf`) |
+| `$ABOX_HOME/ca/` | corporate CAs that proxy and brokers trust upstream (e.g. if the corporate proxy breaks up TLS itself) |
+| `$ABOX_HOME/egress.env` | settings (from [.env.example](.env.example)): upstream proxy, ports, `POLICY_*` |
+| `$ABOX_STATE/clients/clients.yaml` | VM identities: token hashes, groups, git keys |
+| `$ABOX_STATE/credentials/` | credential profiles (`abox cred add`) |
+| `$ABOX_STATE/secrets/egress/pki/` | generated CA files |
+| `$ABOX_STATE/secrets/egress/git-broker/` | host key of the brokers (shared by all instances) |
+| `$ABOX_STATE/secrets/egress/git-broker-<name>/` | upstream key and pinned upstream host keys of one broker instance |
+| `$ABOX_STATE/compose.brokers.yaml` | Compose services of the brokers, generated from `brokers.conf` on every `just` call (do not edit) |
+| `$ABOX_STATE/secrets/egress/mcp-lab/` | proxy token of the identity `mcp-lab.inspector` |
+| `$ABOX_STATE/logs/` | log files of proxy and brokers |
 
-## Einrichten
+## Setup
 
 ```sh
-abox proxy setup   # egress.env und Git-Policies aus den Vorlagen, CA, Broker-Keys, Broker-Image, Start
-abox proxy status  # laufen Proxy und Broker, antwortet der Proxy?
-abox proxy update  # Images aktualisieren, laufende Container ersetzen (--latest: gepinnte Versionen anheben)
+abox proxy setup   # egress.env, brokers.conf and git policies from the templates, CA, broker keys, broker image, start
+abox proxy status  # are proxy and brokers running, does the proxy answer?
+abox proxy update  # update images, replace running containers (--latest: raise pinned versions)
 ```
 
-Danach `$ABOX_HOME/egress.env` prüfen (`UPSTREAM_PROXY`, `POLICY_*`) und die ausgegebenen Broker-Keys bei GitLab
-bzw. GitHub registrieren. Voraussetzungen: Podman oder Docker, `just`, `openssl`.
+Then check `$ABOX_HOME/egress.env` (`UPSTREAM_PROXY`, `POLICY_*`) and `$ABOX_HOME/git/brokers.conf`, and register
+the printed broker keys at the git servers. Prerequisites: Podman or Docker, `just`, `openssl`.
 
-Die Engine wählt das Justfile selbst: `ENGINE` (`podman`/`docker`), falls gesetzt, sonst die Engine, in der die
-abox-Container schon laufen, sonst die erste erreichbare (Podman vor Docker). `just help` zeigt sie an.
-Für `podman compose` genügt `podman-compose` oder `docker-compose` als Provider: vom Compose-Programm werden nur
-`build`, `pull`, `up`, `stop`, `down` und `config --services` verwendet, alles andere läuft direkt über die Engine.
-`COMPOSE` setzt einen eigenen Compose-Befehl. Beim Wechsel der Engine zuerst `just down` mit der alten
-(`ENGINE=docker just down`), sonst sind die Ports belegt. `host.containers.internal` in `UPSTREAM_PROXY`
-gilt für beide (unter Docker Desktop wird daraus `host.docker.internal`).
+The Justfile chooses the engine itself: `ENGINE` (`podman`/`docker`) if set, else the engine in which the abox
+containers already run, else the first reachable one (Podman before Docker). `just help` shows it. For
+`podman compose`, `podman-compose` or `docker-compose` as the provider is enough: only `build`, `pull`, `up`,
+`stop`, `down` and `config --services` are used from the Compose program, everything else goes directly through
+the engine. `COMPOSE` sets an own Compose command. When switching the engine, run `just down` with the old one
+first (`ENGINE=docker just down`), otherwise the ports are taken. `host.containers.internal` in `UPSTREAM_PROXY`
+works for both (Docker Desktop turns it into `host.docker.internal`).
 
 ## PKI
 
-`abox proxy setup` (`just ca`) erzeugt in `$ABOX_STATE/secrets/egress/pki/`:
+`abox proxy setup` (`just ca`) creates in `$ABOX_STATE/secrets/egress/pki/`:
 
-- **Root-CA** (`root/`, EC P-384, 10 Jahre). Nur `abox-egress-root-ca.crt` wird auf die VMs
-  verteilt. Den Root-Key nach der Erstellung offline ablegen. Er wird nur zum Erneuern des Intermediate gebraucht.
-- **Intermediate-CA** (`intermediate/`, EC P-256, 397 Tage, `pathlen:0`, EKU `serverAuth`). Nur dieser
-  Key kommt in den Container (`mitmproxy/mitmproxy-ca.pem` = Key + Intermediate + Root). Er wird beim Start
-  in ein tmpfs kopiert.
+- **Root CA** (`root/`, EC P-384, 10 years). Only `abox-egress-root-ca.crt` is distributed to the VMs. Store the
+  root key offline after creation. It is only needed to renew the intermediate.
+- **Intermediate CA** (`intermediate/`, EC P-256, 397 days, `pathlen:0`, EKU `serverAuth`). Only this key goes
+  into the container (`mitmproxy/mitmproxy-ca.pem` = key + intermediate + root). It is copied to a tmpfs at
+  start.
 
-Erneuern: `just ca-renew && just recreate`. Die VMs müssen nichts ändern, weil die Root-CA gleich bleibt.
-Namen und Laufzeiten lassen sich über `CA_ORG`, `ROOT_CA_CN`, `INT_CA_CN`, `ROOT_CA_DAYS` und `INT_CA_DAYS`
-anpassen.
+Renew: `just ca-renew && just recreate`. The VMs need no change, because the root CA stays the same. Names and
+lifetimes can be set with `CA_ORG`, `ROOT_CA_CN`, `INT_CA_CN`, `ROOT_CA_DAYS` and `INT_CA_DAYS`.
 
-## Eine VM ohne abox anbinden
+## Connecting a VM without abox
 
-abox richtet seine Boxen selbst ein. Eine andere VM braucht die Root-CA, eine Identität (`just add-client`, siehe
-unten) und die Proxy-Variablen:
+abox sets up its boxes itself. Another VM needs the root CA, an identity (`just add-client`, see below) and the
+proxy variables:
 
 ```sh
-# Root-CA installieren (Debian/Ubuntu)
+# Install the root CA (Debian/Ubuntu)
 sudo cp abox-egress-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates
 # RHEL/Fedora: /etc/pki/ca-trust/source/anchors/ + update-ca-trust
 
 export HTTPS_PROXY=http://vm-agent-01:<token>@<proxy-host>:8888
 export HTTP_PROXY=$HTTPS_PROXY NO_PROXY=localhost,127.0.0.1
-# Laufzeiten mit eigenem CA-Store:
+# Runtimes with their own CA store:
 export NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/abox-egress-root-ca.crt
 export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 ```
 
-Zusätzlich muss der direkte Egress der VMs per Firewall blockiert sein, sodass nur der Proxy erreichbar ist.
-Ohne diese Sperre lässt sich der Proxy umgehen.
+In addition, a firewall must block the VMs' direct egress so that only the proxy is reachable. Without this
+block, the proxy can be bypassed.
 
-## Clients (VM-Identitäten)
+## Clients (VM identities)
 
-`abox up --box <box>` legt die Identitäten einer Box selbst an. Von Hand (in `egress/`):
+`abox up --box <box>` creates the identities of a box itself. By hand (in `egress/`):
 
 ```sh
 just add-client vm-build-01 --group build --cidr 10.20.0.15/32 --description "Build runner"
-just rotate-client vm-build-01      # neuer Token, alter wird ungültig
+just rotate-client vm-build-01      # new token, the old one becomes invalid
 just remove-client vm-build-01
 ```
 
-In `$ABOX_STATE/clients/clients.yaml` steht nur der SHA-256-Hash eines 256-Bit-Zufallstokens. Mit `disabled: true` wird eine VM
-gesperrt. Das gilt per Hot-Reload auch für bereits offene Verbindungen. `source_cidrs` bindet die Identität an
-Quellnetze. Achtung: Mit Rootless-Podman und Port-Forwarding (z. B. auf macOS) sieht der Proxy statt der
-echten VM-IP die Gateway-IP.
+`$ABOX_STATE/clients/clients.yaml` holds only the SHA-256 hash of a 256-bit random token. `disabled: true`
+blocks a VM; through hot reload this also applies to connections that are already open. `source_cidrs` binds
+the identity to source networks. Note: with rootless Podman and port forwarding (e.g. on macOS), the proxy sees
+the gateway IP instead of the real VM IP.
 
 ## Policies
 
-Siehe Kopfkommentar in [../policy/policy.yaml](../policy/policy.yaml). Die Regeln sind auf drei Ebenen und
-mehrere Dateien verteilt. `policy.yaml` listet sie unter `include` in Auswertungsreihenfolge (eigene Regeln
-zuerst, dann die Dateien der Reihe nach, erste passende Regel gewinnt):
+See the header comment in [../policy/policy.yaml](../policy/policy.yaml). The rules are spread over three levels
+and several files. `policy.yaml` lists them under `include` in evaluation order (own rules first, then the files
+in order; the first matching rule wins):
 
 ```yaml
-rules:                                   # globale Regeln (Werkzeug), vor allen Dateien
+rules:                                   # global rules (tool), before all files
   - {name: deny-destructive-methods, match: {methods: [DELETE]}, action: deny}
 include:
-  - {dir: ../site}                                              # $ABOX_HOME/policy/*.yaml, ohne Einschränkung
-  - {boxes: ../boxes}                                           # $ABOX_HOME/boxes/<box>/policy.yaml, je nur <box>.*
-  - {file: policy-agent-copilot.yaml, groups: [abox-copilot]}   # nur Clients dieser Gruppe
-  - policy-x.yaml                                               # ohne Einschränkung
+  - {dir: ../site}                                              # $ABOX_HOME/policy/*.yaml, unrestricted
+  - {boxes: ../boxes}                                           # $ABOX_HOME/boxes/<box>/policy.yaml, each only <box>.*
+  - {file: policy-agent-copilot.yaml, groups: [abox-copilot]}   # only clients of this group
+  - policy-x.yaml                                               # unrestricted
 ```
 
-`box` und `groups` schränken alle Regeln der Datei zusätzlich zu deren eigenen `clients`/`groups` ein.
-Eine Box-Datei kann also nie einer anderen Box etwas erlauben. Die globalen Regeln in `policy.yaml` gelten vor
-allen Dateien: Was dort erlaubt oder verboten ist, kann keine andere Datei ändern.
+`box` and `groups` restrict all rules of the file in addition to their own `clients`/`groups`. A box file can
+therefore never allow anything for another box. The global rules in `policy.yaml` apply before all files: what
+they allow or deny, no other file can change.
 
-- `{dir: ../site}` bindet jede `<name>.yaml` in `$ABOX_HOME/policy/` ein (im Container `/config/site`, nach Namen
-  sortiert; Dateien mit `_` am Anfang nicht). Diese Regeln gelten wie geschrieben, also für **jede** Identität,
-  die sie nicht selbst mit `clients`/`groups` einschränken. Sie stehen vor den Box-Regeln: Eine Box kann
-  eigene Regeln nicht aufheben.
-- `{boxes: ../boxes}` bindet `policy.yaml` jeder Box ein (im Container `/config/boxes`), den Scope `box: <box>`
-  leitet der Proxy aus dem Ordnernamen ab. Neue Boxen brauchen deshalb keinen Eintrag; `abox new` legt die Datei
-  an, der Proxy lädt sie automatisch.
+- `{dir: ../site}` includes every `<name>.yaml` in `$ABOX_HOME/policy/` (in the container `/config/site`, sorted
+  by name; not files starting with `_`). These rules apply as written, that is to **every** identity unless
+  they restrict themselves with `clients`/`groups`. They come before the box rules: a box cannot override own
+  rules.
+- `{boxes: ../boxes}` includes the `policy.yaml` of every box (in the container `/config/boxes`); the proxy
+  derives the scope `box: <box>` from the folder name. New boxes therefore need no entry; `abox new` creates the
+  file and the proxy loads it automatically.
 
-Aufbau einer Regel:
+Structure of a rule:
 
 ```yaml
 default_action: deny
-rules:                         # erste passende Regel gewinnt
+rules:                         # the first matching rule wins
   - name: llm-chat
-    groups: [agents]           # oder clients: [vm-agent-01]
+    groups: [agents]           # or clients: [vm-agent-01]
     match:
-      hosts: [api.openai.com]  # exakt, "*.example.com", Glob, "~regex"
+      hosts: [api.openai.com]  # exact, "*.example.com", glob, "~regex"
       methods: [POST]
-      paths: [/v1/chat/completions]   # "*" = ein Segment, "**" = beliebig tief
+      paths: [/v1/chat/completions]   # "*" = one segment, "**" = any depth
       query:
         api-version: {in: ["2024-10-21"], optional: true}
       headers:
         content-type: {prefix: application/json}
       json:
-        model: [gpt-4.1, gpt-4.1-mini]              # Liste = in
+        model: [gpt-4.1, gpt-4.1-mini]              # list = in
         max_tokens: {type: integer, lte: 8192, optional: true}
         "messages[*].role": {in: [system, user, assistant, tool]}
         "tools[*].type": {not_in: [web_search], optional: true}
     action: allow              # allow | deny | passthrough
-    # upstream_tls_verify: false   # nur für LAN-Geräte mit selbstsigniertem Zertifikat, siehe unten
+    # upstream_tls_verify: false   # only for LAN devices with a self-signed certificate, see below
 ```
 
-Policies vor dem Ausrollen testen (in `egress/`):
+Test policies before rolling them out (in `egress/`):
 
 ```sh
 just eval --client vm-agent-01 POST https://api.openai.com/v1/chat/completions \
@@ -182,53 +181,53 @@ just eval --client vm-agent-01 POST https://api.openai.com/v1/chat/completions \
 # request: allow  rule=llm-chat-completions
 ```
 
-Änderungen an `policy.yaml`, an allen eingebundenen Dateien (auch neuen in `$ABOX_HOME/policy/` und neuen Boxen) und an `clients.yaml` werden ohne Neustart übernommen. Änderungen am Python-Code
-(`proxy/*.py`) brauchen `just recreate`. Eine ungültige Datei wird
-abgelehnt und geloggt, die vorherige Policy bleibt aktiv. Auf macOS mit podman-Machine kann die Übernahme
-wegen des virtiofs-Cachings einige Sekunden dauern.
+Changes to `policy.yaml`, to all included files (also new ones in `$ABOX_HOME/policy/` and new boxes) and to
+`clients.yaml` take effect without a restart. Changes to the Python code (`proxy/*.py`) need `just recreate`. An
+invalid file is rejected and logged; the previous policy stays active. On macOS with a Podman machine, taking
+over a change can take a few seconds because of virtiofs caching.
 
-### Lokale Credentials
+### Local credentials
 
-Mit `abox cred add --box <box>` lassen sich `Authorization`- und `Cookie`-Header aus einem cURL-Aufruf
-übernehmen, oder ein nackter Token (API-Key, Personal Access Token): Ist der eingefügte Text kein cURL-Aufruf,
-fragt das CLI nach dem Host oder einer HTTPS-URL und speichert `Authorization: Bearer <token>`. Ein Token, der
-schon mit `Bearer ` oder `token ` beginnt, bleibt so. Basic-Auth und Cookies gehen nur per cURL. Die
-Zwischenablage wird nach dem Lesen geleert. Freigegeben sind sie für den Agent der Box, optional auch für `shell` und `vscode`
-(`abox cred add --box <box> --identity shell --identity vscode`). Ein Profil gehört damit genau einer Box: `abox cred list --box <box>` zeigt nur
-deren Profile, `abox cred rm --box <box> --host <host>` entfernt nur eigene. Für Sonderfälle (Gruppen, mehrere Boxen) fragt
-`just credentials` in `egress/` frei nach Client-IDs und Gruppen. Das Tool leitet den exakten Host aus der URL ab
-und speichert Werte getrennt mit Dateirechten `600` unter `$ABOX_STATE/credentials/`
-(im Container nur lesbar). Der Proxy ersetzt diese Header erst nach einer erfolgreichen Policy-Prüfung,
-und nur für den passenden Host und freigegebenen Client bzw. Gruppe. Bei diesen Requests entfernt
-er `Set-Cookie` aus der Antwort. TLS-Passthrough-Verbindungen können nicht injiziert werden.
+`abox cred add --box <box>` takes `Authorization` and `Cookie` headers from a cURL command, or a bare token
+(API key, personal access token): if the pasted text is not a cURL command, the CLI asks for the host or an
+HTTPS URL and stores `Authorization: Bearer <token>`. A token that already starts with `Bearer ` or `token `
+stays as it is. Basic auth and cookies work only through cURL. The clipboard is cleared after reading. The
+credentials are allowed for the box agent, optionally also for `shell` and `vscode`
+(`abox cred add --box <box> --identity shell --identity vscode`). A profile therefore belongs to exactly one box:
+`abox cred list --box <box>` shows only its profiles, `abox cred rm --box <box> --host <host>` removes only its
+own. For special cases (groups, several boxes), `just credentials` in `egress/` asks freely for client IDs and
+groups. The tool derives the exact host from the URL and stores the values separately with file mode `600` under
+`$ABOX_STATE/credentials/` (read-only in the container). The proxy replaces these headers only after a
+successful policy check, and only for the matching host and allowed client or group. For these requests it
+removes `Set-Cookie` from the response. TLS passthrough connections cannot be injected.
 
 ```sh
-abox cred add --box mybox                 # Agent von mybox
+abox cred add --box mybox                 # agent of mybox
 abox cred list --box mybox
 abox cred rm --box mybox --host api.example.com
 ```
 
-Nach dem Speichern, Aktualisieren oder Entfernen eines Profils startet das CLI nur den `egress-proxy`
-neu, damit die Änderungen sofort aktiv sind. Bei einem Neustartfehler bleiben die Dateien gespeichert
-bzw. entfernt; das CLI meldet den Fehler samt erneutem `just recreate-proxy`-Befehl.
-Credentials sollten nur für notwendige Hosts und dedizierte Clients/Gruppen freigegeben werden;
-eine Egress-Allow-Regel für den Host bleibt zusätzlich erforderlich. Die Eingabe (cURL-Aufruf oder Token)
-wird nicht angezeigt und nicht ausgeführt.
+After saving, updating or removing a profile, the CLI restarts only the `egress-proxy`, so the changes take
+effect immediately. If the restart fails, the files stay saved or removed; the CLI reports the error together
+with the `just recreate-proxy` command to run again. Allow credentials only for necessary hosts and dedicated
+clients or groups; an egress allow rule for the host is still required. The input (cURL command or token) is
+neither shown nor executed.
 
-### Dienste auf dem Host (z. B. oMLX)
+### Services on the host (e.g. oMLX)
 
-Ein Dienst, der auf dem Mac nur auf `127.0.0.1` lauscht (z. B. ein lokaler Modell-Server), ist für die Boxen
-über den Proxy als `host.containers.internal:<port>` erreichbar (unter Docker auch `host.docker.internal`). Für
-diese Hosts (Option `egress_local_hosts`, Default `credentials.LOCAL_HOSTS`) gilt:
+A service that listens only on `127.0.0.1` on the Mac (e.g. a local model server) is reachable for the boxes
+through the proxy as `host.containers.internal:<port>` (with Docker also `host.docker.internal`). For these hosts
+(option `egress_local_hosts`, default `credentials.LOCAL_HOSTS`):
 
-- Der Proxy verbindet immer **direkt**, nie über den Upstream-Proxy, der sie weder erreicht noch auflöst.
-- Credential-Profile werden auch über **HTTP** eingesetzt (sonst nur HTTPS), denn der Request verlässt den Mac
-  nicht. `abox cred add` nimmt deshalb auch `http://host.containers.internal:<port>/…` an, für andere Hosts nur
-  HTTPS.
-- `host.containers.internal` führt zu **jedem** Dienst auf dem localhost des Macs. Regeln dafür immer mit
-  `ports: [<port>]` und Pfaden einschränken.
+- The proxy always connects **directly**, never through the upstream proxy, which can neither reach nor resolve
+  them.
+- Credential profiles are also injected over **HTTP** (otherwise only HTTPS), because the request does not leave
+  the Mac. `abox cred add` therefore also accepts `http://host.containers.internal:<port>/…`; for other hosts
+  only HTTPS.
+- `host.containers.internal` leads to **every** service on the Mac's localhost. Always restrict rules for it
+  with `ports: [<port>]` and paths.
 
-Beispiel: pi in einer Box `mybox` nutzt nur oMLX (OpenAI-API auf Port 8000) und keine Cloud-Modelle
+Example: pi in a box `mybox` uses only oMLX (OpenAI API on port 8000) and no cloud models
 (in `$ABOX_HOME/boxes/mybox/policy.yaml`):
 
 ```yaml
@@ -245,98 +244,98 @@ Beispiel: pi in einer Box `mybox` nutzt nur oMLX (OpenAI-API auf Port 8000) und 
   action: allow
 ```
 
-In pi ist oMLX ein Provider in `~/.pi/agent/models.json` (`baseUrl: http://host.containers.internal:8000/v1`,
-`api: openai-completions`, `apiKey` nur ein Platzhalter); den echten Key setzt der Proxy ein
-(`abox cred add --box mybox`, Host `host.containers.internal`).
+In pi, oMLX is a provider in `~/.pi/agent/models.json` (`baseUrl: http://host.containers.internal:8000/v1`,
+`api: openai-completions`, `apiKey` only a placeholder); the proxy injects the real key
+(`abox cred add --box mybox`, host `host.containers.internal`).
 
-### Semantik und Schutzmechanismen
+### Semantics and safeguards
 
-- **Pfade** werden vor dem Vergleich normalisiert: Percent-Decoding, `//` wird zu `/`, `.`/`..` werden aufgelöst.
-  Damit greifen Umgehungen wie `/a/%2e%2e/b` nicht.
-- **Mehrfachwerte** (wiederholte Query-Parameter, `[*]` im JSON-Pfad) müssen standardmäßig *alle* passen
-  (`match: all`). Für Deny-Regeln ist meist `match: any` sinnvoll.
-- **Fehlende Werte** matchen nicht, ausser mit `optional: true` oder `present: false`.
-  `query_strict: true` lehnt zusätzlich nicht gelistete Parameter ab.
-- **JSON**: strikte Typen (`"10"` ≠ `10`, `0` ≠ `false`). Bodies mit doppelten Keys und nicht parsebare
-  Bodies erfüllen keine JSON-Bedingung. `Content-Encoding` (gzip etc.) wird vorher dekodiert.
-- **Domain-Fronting**: Host-Header und TLS-SNI müssen zum CONNECT-Ziel passen.
-- **Ports**: Ohne Angabe gelten nur 80 und 443 (`ports: "*"` für alle).
-- **Nicht-HTTP-Verkehr** in CONNECT-Tunneln wird blockiert. HTTP/3 ist deaktiviert.
-  Für Endpunkte mit Certificate-Pinning oder mTLS gibt es `action: passthrough`, das nur mit
-  Client/Gruppe/Host/Port kombinierbar ist und keine Inspektion erlaubt.
-- **Upstream-Zertifikat nicht prüfen**: `upstream_tls_verify: false` auf einer Regel schaltet die Prüfung des
-  Server-Zertifikats (Kette und Hostname) nur für HTTPS-Requests ab, die diese Regel erlaubt, z. B. für ein
-  LAN-Gerät mit selbstsigniertem Zertifikat ohne passenden Hostnamen. Gegenüber dem Client bleibt alles gleich
-  (Interception mit der Proxy-CA, Policy pro Request). Nur mit `action: allow` und exakten `hosts` (keine
-  Wildcards, Globs oder Regex). Credential-Profile werden für solche Requests nie injiziert. Die Entscheidung
-  fällt pro Upstream-Verbindung beim ersten Request, weitere Requests auf derselben Verbindung nutzen sie mit.
-  Im Log steht `tls=noverify`.
-- Request-Bodies werden immer vollständig gepuffert, damit JSON-Regeln den ganzen Body sehen. Requests über
-  `MAX_REQUEST_BODY` (Default 10 MB) werden mit 413 abgewiesen. Responses werden nicht inspiziert und ungepuffert
-  gestreamt (grosse Downloads, SSE-Token-Streaming von LLM-APIs).
+- **Paths** are normalized before matching: percent decoding, `//` becomes `/`, `.`/`..` are resolved. Bypasses
+  such as `/a/%2e%2e/b` therefore do not work.
+- **Multiple values** (repeated query parameters, `[*]` in the JSON path) must *all* match by default
+  (`match: all`). For deny rules, `match: any` is usually what you want.
+- **Missing values** do not match, except with `optional: true` or `present: false`. `query_strict: true` also
+  rejects parameters that are not listed.
+- **JSON**: strict types (`"10"` ≠ `10`, `0` ≠ `false`). Bodies with duplicate keys and bodies that cannot be
+  parsed meet no JSON condition. `Content-Encoding` (gzip etc.) is decoded first.
+- **Domain fronting**: the Host header and TLS SNI must match the CONNECT target.
+- **Ports**: without `ports`, only 80 and 443 apply (`ports: "*"` for all).
+- **Non-HTTP traffic** in CONNECT tunnels is blocked. HTTP/3 is disabled. For endpoints with certificate pinning
+  or mTLS there is `action: passthrough`, which can only be combined with client/group/host/port and allows no
+  inspection.
+- **Not verifying the upstream certificate**: `upstream_tls_verify: false` on a rule turns off the check of the
+  server certificate (chain and host name) only for HTTPS requests that this rule allows, e.g. for a LAN device
+  with a self-signed certificate without a matching host name. Towards the client nothing changes (interception
+  with the proxy CA, policy per request). Only with `action: allow` and exact `hosts` (no wildcards, globs or
+  regex). Credential profiles are never injected into such requests. The decision is made per upstream
+  connection at the first request; further requests on the same connection reuse it. The log shows
+  `tls=noverify`.
+- Request bodies are always buffered completely, so JSON rules see the whole body. Requests above
+  `MAX_REQUEST_BODY` (default 10 MB) are rejected with 413. Responses are not inspected and are streamed
+  unbuffered (large downloads, SSE token streaming of LLM APIs).
 
-### Bekannte Grenzen
+### Known limits
 
-- `Proxy-Authorization` geht zwischen VM und Proxy im Klartext über die Leitung (Basic-Auth). Proxy und VMs
-  sollten deshalb in einem isolierten Netz oder hinter WireGuard/IPsec laufen.
-- WebSocket-Upgrades werden geprüft, die einzelnen Nachrichten danach nicht.
-- Prüfungen auf Form-Bodies (`application/x-www-form-urlencoded`, multipart) gibt es nicht. Allow-Listen mit
-  JSON-Bedingungen sind deshalb sicherer als Deny-Regeln.
-- Ziele mit internen IPs werden nicht automatisch geblockt. Erlaubte Hosts gezielt definieren.
+- `Proxy-Authorization` travels in clear text between VM and proxy (basic auth). Proxy and VMs should therefore
+  run in an isolated network or behind WireGuard/IPsec.
+- WebSocket upgrades are checked, the individual messages afterwards are not.
+- There are no checks on form bodies (`application/x-www-form-urlencoded`, multipart). Allow lists with JSON
+  conditions are therefore safer than deny rules.
+- Targets with internal IPs are not blocked automatically. Define allowed hosts deliberately.
 
-## MCP-Lab (MCP Inspector)
+## MCP lab (MCP Inspector)
 
-Zum Erkunden von Remote-MCP-Servern und zum Ableiten von Policies läuft der
-[MCP Inspector](https://github.com/modelcontextprotocol/inspector) (offizielles Image, Version in
-[compose.yaml](compose.yaml)) als Container neben dem Proxy, unabhängig von jeder Box:
+To explore remote MCP servers and derive policies, the
+[MCP Inspector](https://github.com/modelcontextprotocol/inspector) (official image, version in
+[compose.yaml](compose.yaml)) runs as a container next to the proxy, independent of any box:
 
 ```text
-Browser (Host) ── 127.0.0.1:6274 ──► mcp-inspector-ui (Relay, Netz egress + mcp-lab)
+browser (host) ── 127.0.0.1:6274 ──► mcp-inspector-ui (relay, networks egress + mcp-lab)
                                         │
-                                        ▼  Netz mcp-lab (internal: kein Gateway, kein Internet, kein Host)
+                                        ▼  network mcp-lab (internal: no gateway, no Internet, no host)
                                      mcp-inspector ── HTTPS_PROXY (mcp-lab.inspector) ──► egress-proxy:8888
-                                                                                            │ eigene Regeln,
-                                                                                            │ Token-Injektion, Audit-Log
+                                                                                            │ own rules,
+                                                                                            │ token injection, audit log
                                                                                             ▼
-                                                                                         MCP-Server
+                                                                                         MCP server
 ```
 
-- Der Inspector hängt nur am internen Netz `mcp-lab`. Sein einziger Partner dort ist der egress-proxy.
-  Externe Namen lösen nicht auf, direkte IPs und der Host sind nicht erreichbar. Jeder Request geht deshalb
-  über den Proxy, mit eigener Identität `mcp-lab.inspector` (Gruppe `abox-mcp-lab`). Box-Regeln gelten dafür
-  nie, die Lab-Regeln nie für eine Box.
-- Docker publiziert keine Ports von Containern in internen Netzen. Den Browser-Zugang übernimmt deshalb ein
-  kleiner TCP-Relay ([mcp-lab/relay.mjs](mcp-lab/relay.mjs), gleiches Image), nur auf `127.0.0.1`. Die Boxen
-  erreichen diese Ports nicht: Ihre Firewall lässt nur den Proxy- und die Broker-Ports zu.
-- Tokens der MCP-Server bleiben im Proxy (`just lab-cred`, wie `abox cred add`). Im Inspector bleibt die
-  Authentisierung leer. Eigene Secrets des Inspectors (z. B. in der UI eingegebene Header) liegen nur im
-  Speicher (`MCP_INSPECTOR_SECRET_STORE=memory`); das Volume `mcp-lab-data` speichert nur die Serverliste.
-- `just start` startet das Lab nicht (Compose-Profil `mcp-lab`). `just stop` und `just down` beziehen es ein.
-- Das Lab hat keine Regeln im Repository. Die Server, die es erkunden darf, stehen in `$ABOX_HOME/policy/`
-  (z. B. `mcp-lab.yaml`), jede Regel mit `groups: [abox-mcp-lab]`, sonst gälte sie für alle Identitäten.
+- The Inspector is attached only to the internal network `mcp-lab`. Its only peer there is the egress proxy.
+  External names do not resolve, direct IPs and the host are unreachable. Every request therefore goes through
+  the proxy, with its own identity `mcp-lab.inspector` (group `abox-mcp-lab`). Box rules never apply to it, and
+  the lab rules never to a box.
+- Docker publishes no ports of containers in internal networks. A small TCP relay
+  ([mcp-lab/relay.mjs](mcp-lab/relay.mjs), same image) therefore provides browser access, only on `127.0.0.1`.
+  The boxes cannot reach these ports: their firewall allows only the proxy and broker ports.
+- Tokens of the MCP servers stay in the proxy (`just lab-cred`, like `abox cred add`). Authentication stays empty
+  in the Inspector. The Inspector's own secrets (e.g. headers entered in the UI) are kept only in memory
+  (`MCP_INSPECTOR_SECRET_STORE=memory`); the volume `mcp-lab-data` stores only the server list.
+- `just start` does not start the lab (Compose profile `mcp-lab`). `just stop` and `just down` include it.
+- The lab has no rules in the repository. The servers it may explore are listed in `$ABOX_HOME/policy/`
+  (e.g. `mcp-lab.yaml`), each rule with `groups: [abox-mcp-lab]`, otherwise it would apply to all identities.
 
 ```sh
-just lab                 # einmalig Identität + Token (lab-init), dann Inspector starten → http://localhost:6274
-just lab-cred            # Token eines MCP-Servers hinterlegen: API-Key kopieren, Enter, Host/URL eingeben
-just lab-cred list       # bzw. rm <host>
-just lab-logs            # Audit-Log nur des Labs, mit mcp=<Methode>[:<Tool>]
+just lab                 # once identity + token (lab-init), then start the Inspector → http://localhost:6274
+just lab-cred            # store the token of an MCP server: copy the API key, Enter, enter host/URL
+just lab-cred list       # or rm <host>
+just lab-logs            # audit log of the lab only, with mcp=<method>[:<tool>]
 just lab-stop
 ```
 
-Im Browser: Transport **Streamable HTTP**, URL des Servers (z. B. `https://wiki.example.com/mcp`), keine
-Authentisierung. Ohne hinterlegtes Token antwortet ein Server mit 401, und der Inspector bietet OAuth an.
-Das ist bewusst nicht freigegeben (die Lab-Regel erlaubt nur `/mcp`, nicht `/.well-known/oauth-*` und die
-Login-Pfade): Mit OAuth läge das Token beim Client. Stattdessen einen API-Key mit `just lab-cred` hinterlegen,
-z. B. für Outline: unter Settings → API Keys erzeugen und kopieren, `just lab-cred`, Enter, als Host
-`wiki.example.com` (oder die URL des Servers) eingeben. Ohne Browser gibt es den CLI-Modus:
+In the browser: transport **Streamable HTTP**, URL of the server (e.g. `https://wiki.example.com/mcp`), no
+authentication. Without a stored token a server answers with 401, and the Inspector offers OAuth. This is
+deliberately not allowed (the lab rule allows only `/mcp`, not `/.well-known/oauth-*` and the login paths): with
+OAuth, the token would be with the client. Store an API key with `just lab-cred` instead, e.g. for Outline:
+create and copy it under Settings → API Keys, `just lab-cred`, Enter, enter `wiki.example.com` (or the server's
+URL) as host. Without a browser there is the CLI mode:
 
 ```sh
 podman exec abox_mcp-inspector_1 sh /lab/entrypoint.sh --cli https://wiki.example.com/mcp --transport http --method tools/list
 ```
 
-Vorgehen beim Ableiten: Server in `$ABOX_HOME/policy/mcp-lab.yaml` mit `groups: [abox-mcp-lab]` breit
-freigeben (Host, `/mcp`, GET/POST), im Inspector durchspielen, in `just lab-logs` ablesen, welche Methoden
-und Tools gebraucht werden, dann schmale Regeln für den Box-Agent schreiben und mit `just eval` prüfen:
+Deriving a policy: allow the server broadly in `$ABOX_HOME/policy/mcp-lab.yaml` with `groups: [abox-mcp-lab]`
+(host, `/mcp`, GET/POST), try it in the Inspector, read the needed methods and tools in `just lab-logs`, then
+write narrow rules for the box agent and check them with `just eval`:
 
 ```yaml
 - name: mybox-outline-mcp-read
@@ -351,59 +350,57 @@ und Tools gebraucht werden, dann schmale Regeln für den Box-Agent schreiben und
   action: allow
 ```
 
-Für das Erkunden einen API-Key nur mit Leserechten verwenden: Die Lab-Regel schränkt `tools/call` nicht ein.
-Credential-Profile gelten pro Host: Soll später auch ein Box-Agent denselben Server nutzen, teilen sich Lab und
-Box dasselbe Token (`just credentials`, beide Clients freigeben).
+Use a read-only API key for exploring: the lab rule does not restrict `tools/call`. Credential profiles apply per
+host: if a box agent later uses the same server, lab and box share the same token (`just credentials`, allow
+both clients).
 
-## Git über SSH (git-broker)
+## Git over SSH (git broker)
 
-Der GitLab-Server (z. B. `gitlab.example.com`) ist oft nur per SSH erreichbar (hier Port 2222). Durch einen
-HTTP-Proxy liesse sich SSH nicht inspizieren. Deshalb gibt es einen eigenen Broker:
+Git servers are often reachable over SSH only (e.g. GitLab on port 2222). An HTTP proxy cannot inspect SSH,
+so there is a separate broker:
 
 ```text
-VM: git@gitlab.example.com:team/repo.git ──ssh (Agent-Key)──> 192.168.5.2:2223 = git-broker (Host 127.0.0.1:2223)
-  sshd: AuthorizedKeysCommand ordnet den Key einer Identität aus $ABOX_STATE/clients/clients.yaml zu
-        (restrict,command="git-broker.py <client>": keine Shell, kein PTY, kein Forwarding)
-  git-broker.py: SSH_ORIGINAL_COMMAND prüfen → Policy der Instanz ($ABOX_HOME/git/<policy>.yaml) → Audit-Log
-        └─ ssh -i <Broker-Key> git@gitlab.example.com:2222 "git-upload-pack 'team/repo.git'"
+VM: git@gitlab.example.com:team/repo.git ──ssh (agent key)──> 192.168.5.2:2223 = git-broker (host 127.0.0.1:2223)
+  sshd: AuthorizedKeysCommand maps the key to an identity from $ABOX_STATE/clients/clients.yaml
+        (restrict,command="git-broker.py <client>": no shell, no PTY, no forwarding)
+  git-broker.py: check SSH_ORIGINAL_COMMAND → policy of the instance ($ABOX_HOME/git/<policy>.yaml) → audit log
+        └─ ssh -i <broker key> git@gitlab.example.com:2222 "git-upload-pack 'team/repo.git'"
 ```
 
-- Erlaubt sind nur `git-upload-pack` und `git-upload-archive` (fetch), `git-receive-pack` (push) sowie
-  `git-lfs-authenticate`. Repo-Pfade werden validiert (keine `..`, nur sichere Zeichen) und neu gequotet
-  weitergereicht.
-- Der echte Upstream-Key bleibt im Broker. Die VMs haben nur eigene Keys, die ausschliesslich beim Broker gelten.
-  Gesperrt werden sie mit `disabled: true` oder `just remove-ssh-keys <client>`, ohne Neustart.
-- Die SSH-Keys hängen an den bestehenden Identitäten in `clients.yaml` (`ssh_keys`). Gruppen gelten deshalb
-  für HTTP und Git gleich.
+- Only `git-upload-pack` and `git-upload-archive` (fetch), `git-receive-pack` (push) and `git-lfs-authenticate`
+  are allowed. Repo paths are validated (no `..`, only safe characters) and passed on re-quoted.
+- The real upstream key stays in the broker. The VMs have only their own keys, which are valid only at the
+  broker. Block them with `disabled: true` or `just remove-ssh-keys <client>`, without a restart.
+- The SSH keys belong to the existing identities in `clients.yaml` (`ssh_keys`). Groups therefore apply to HTTP
+  and Git alike.
 
-`abox proxy setup` richtet die Keys ein (`just git-broker-init`) und gibt die Public Keys aus. Von Hand, in `egress/`:
+`abox proxy setup` sets up the keys (`just git-broker-init`) and prints the public keys. By hand, in `egress/`:
 
 ```sh
-just git-broker-init                         # Broker-Host-Key, Keys + gepinnte Host-Keys aller Broker (Fingerprints prüfen!)
-# Die ausgegebenen Public Keys beim jeweiligen Git-Server registrieren, am besten bei einem Service-Account
-# mit Zugriff nur auf die nötigen Projekte. Er begrenzt alles, was die Policy erlaubt.
-just add-ssh-key vm-agent-01 < vm-key.pub    # Key einer Identität zuordnen
-just git-eval --client vm-agent-01 push team/repo   # Policy des ersten Brokers; sonst --broker <name>
-just start                                   # startet egress-proxy und alle git-broker
+just git-broker-init                         # broker host key, keys + pinned host keys of all brokers (check the fingerprints!)
+# Register the printed public keys at each git server, ideally on a service account
+# with access only to the needed projects. It limits everything the policy allows.
+just add-ssh-key vm-agent-01 < vm-key.pub    # assign a key to an identity
+just git-eval --client vm-agent-01 push team/repo   # policy of the first broker; otherwise --broker <name>
+just start                                   # starts egress-proxy and all git brokers
 ```
 
-Die Regeln in der Policy-Datei einer Instanz werden bei jeder Verbindung neu gelesen. Platzhalter
-`${POLICY_*}` (z. B. der eigene GitLab-Namespace) kommen aus `egress.env`. Code-Änderungen am Broker
-brauchen `just git-broker-build && just recreate`. `just update` (= `abox proxy update`) zieht das mitmproxy-Image
-neu, baut den Broker ohne Cache auf dem neuesten Alpine-Patchstand und ersetzt laufende Container; `just versions`
-zeigt die Image-Stände und ob neuere Releases verfügbar sind. Der Broker baut die Verbindung zum Git-Server direkt auf, nicht
-über den mitmproxy, und das Ziel ist fest konfiguriert (Upstream in `brokers.conf`). Firmen-CAs aus
-`$ABOX_HOME/ca/` bekommt das Image beim Build (für `apk` hinter einem Firmenproxy).
+The rules in an instance's policy file are read again on every connection. Placeholders `${POLICY_*}` (e.g. your
+own GitLab namespace) come from `egress.env`. Code changes to the broker need
+`just git-broker-build && just recreate`. `just update` (= `abox proxy update`) pulls the mitmproxy image again,
+rebuilds the broker without cache on the latest Alpine patch level and replaces running containers;
+`just versions` shows the image versions and whether newer releases are available. The broker connects to the
+git server directly, not through mitmproxy, and the target is fixed (upstream in `brokers.conf`). The image gets
+the corporate CAs from `$ABOX_HOME/ca/` at build time (for `apk` behind a corporate proxy).
 
-Auf der VM-Seite (Box) sorgt `GIT_SSH_COMMAND` dafür, dass `git@gitlab.example.com:…` mit dem Key
-des Agents zum Broker geht. Remote-URLs bleiben unverändert.
+On the VM side (box), `GIT_SSH_COMMAND` makes `git@gitlab.example.com:…` go to the broker with the agent's key.
+Remote URLs stay unchanged.
 
-### Mehrere Git-Server (brokers.conf)
+### Multiple git servers (brokers.conf)
 
-SSH überträgt den Zielhost nicht (anders als SNI bei TLS). Jeder Git-Server bekommt deshalb eine eigene
-Broker-Instanz mit eigenem Port, eigenem Upstream-Key und eigener Policy. Der Broker-Host-Key und die
-Agent-Keys sind für alle Instanzen gleich. Die Instanzen stehen in `$ABOX_HOME/git/brokers.conf`, eine pro
-Zeile, beliebig viele:
+SSH does not transmit the target host (unlike SNI with TLS). Each git server therefore gets its own broker
+instance with its own port, upstream key and policy. The broker host key and the agent keys are the same for all
+instances. The instances are listed in `$ABOX_HOME/git/brokers.conf`, one per line, any number of them:
 
 ```text
 # name    upstream                        listen  policy
@@ -411,122 +408,121 @@ github    git@github.com:22               2222    git-policy-github.yaml
 gitlab    git@gitlab.example.com:2222     2223    git-policy-gitlab.yaml
 ```
 
-| Feld | Bedeutung |
+| Field | Meaning |
 | --- | --- |
-| `name` | Container `git-broker-<name>`, Secrets in `secrets/egress/git-broker-<name>/`, Log `logs/git-broker-<name>-*.log` |
-| `upstream` | `[<user>@]<host>[:<port>]` des Git-Servers (Default User `git`, Port 22) |
-| `listen` | Host-Port `127.0.0.1:<listen>`, aus der VM `192.168.5.2:<listen>` |
-| `policy` | Policy-Datei in `$ABOX_HOME/git/`; fehlt sie, legt `just init` sie aus `policy/examples/` an |
+| `name` | container `git-broker-<name>`, secrets in `secrets/egress/git-broker-<name>/`, log `logs/git-broker-<name>-*.log` |
+| `upstream` | `[<user>@]<host>[:<port>]` of the git server (default user `git`, port 22) |
+| `listen` | host port `127.0.0.1:<listen>`, from the VM `192.168.5.2:<listen>` |
+| `policy` | policy file in `$ABOX_HOME/git/`; if it is missing, `just init` creates it from `policy/examples/` |
 
-Das Justfile erzeugt daraus bei jedem Aufruf `$ABOX_STATE/compose.brokers.yaml` und übergibt es Compose mit
-`-f`. Eine ungültige Zeile bricht jeden `just`-Aufruf mit Datei und Zeilennummer ab. Vor jedem Start
-entfernt `_broker-sync` die Container von Brokern, die nicht mehr in `brokers.conf` stehen oder deren Zeile
-sich geändert hat. `up` erzeugt sie dann neu.
+From it, the Justfile generates `$ABOX_STATE/compose.brokers.yaml` on every call and passes it to Compose with
+`-f`. An invalid line stops every `just` call with the file name and line number. Before every start,
+`_broker-sync` removes the containers of brokers that are no longer in `brokers.conf` or whose line has changed.
+`up` then creates them again.
 
 ```sh
-just init                                    # fehlende Policy-Dateien aus den Vorlagen anlegen
-just git-broker-init <name>                  # Key erzeugen, Host-Keys pinnen (Fingerprints prüfen!)
-# Public Key beim Git-Server registrieren: Service-/Machine-User mit Zugriff nur auf die nötigen Repos, oder Deploy-Key
+just init                                    # create missing policy files from the templates
+just git-broker-init <name>                  # create the key, pin the host keys (check the fingerprints!)
+# Register the public key at the git server: service/machine user with access only to the needed repos, or a deploy key
 just git-eval --broker <name> --client vm-agent-01 push owner/repo
 just start
 ```
 
-Ist Port 22 im Firmennetz gesperrt, für GitHub `git@ssh.github.com:443` als Upstream eintragen (vor
-`git-broker-init`, damit die richtigen Host-Keys gepinnt werden). Die Boxen nutzen ohne `GIT_HOSTS` in
-`box.env` alle Broker (`<host>=<listen>`, bei gleichem Host der erste). Mit `GIT_HOSTS` wählt eine Box
-einzelne aus, z. B. `GIT_HOSTS="github.com=2222"`.
+If port 22 is blocked in the corporate network, use `git@ssh.github.com:443` as the upstream for GitHub (before
+`git-broker-init`, so that the right host keys are pinned). Without `GIT_HOSTS` in `box.env`, the boxes use all
+brokers (`<host>=<listen>`, the first one for the same host). With `GIT_HOSTS`, a box selects some of them, e.g.
+`GIT_HOSTS="github.com=2222"`.
 
-## Audit-Log
+## Audit log
 
-Jede Entscheidung erzeugt eine Key-Value-Zeile auf stdout (`abox logs [--box <box>]`, `just logs`). Wie bei den Verbindungsmeldungen
-von mitmproxy stehen Zeitstempel und Client-Adresse (`[ip:port]`) als Präfix davor, so lassen sich alle
-Zeilen einer Verbindung zuordnen (`just logs -a | grep 10.20.0.15:51234`).
+Every decision produces a key-value line on stdout (`abox logs [--box <box>]`, `just logs`). Like mitmproxy's
+connection messages, the timestamp and client address (`[ip:port]`) come first as a prefix, so all lines of a
+connection can be grouped (`just logs -a | grep 10.20.0.15:51234`).
 
 ```
 [21:27:22.184][10.20.0.15:51234] dec=allow  clt=vm-agent-01 CONNECT example.com:443 rule=example tls=inspect
 [21:27:22.255][10.20.0.15:51234] dec=allow  clt=vm-agent-01 GET https://example.com/search?q rule=example cred=token,cookie stat=200 dur=0.071s b=5120
-[21:27:22.699][10.20.0.15:51240] dec=deny   clt=vm-agent-01 CONNECT www.srf.ch:443 rule=<default>
+[21:27:22.699][10.20.0.15:51240] dec=deny   clt=vm-agent-01 CONNECT www.example.org:443 rule=<default>
 ```
 
-Die Felder in dieser Reihenfolge (einige Keys sind abgekürzt, damit die Zeilen kurz bleiben):
+The fields in this order (some keys are abbreviated to keep the lines short):
 
-| Feld | Steht für | Bedeutung |
+| Field | Stands for | Meaning |
 |---|---|---|
-| `dec` | decision | `allow` / `deny` für den Tunnel (`CONNECT`) oder den einzelnen Request, `unauth` (Proxy-Auth fehlgeschlagen); auf gleiche Breite aufgefüllt |
-| `clt` | client | Authentifizierter Client |
-| Request (ohne Key) | | `CONNECT host:port` oder `METHOD scheme://host[:port]/path?query`; der Port nur, wenn er vom Standard abweicht |
-| `rule` | | Regel, die entschieden hat (`<default>`, wenn keine passt) |
-| `mcp` | | Nur bei JSON-RPC-Bodies (MCP): Methode, bei `tools/call` und `prompts/get` mit Name (`tools/call:search`), `response` (Antwort des Clients auf einen Server-Request), `batch`; ungültige Namen als `?`. Nie Argumente |
-| `tls` | | Bei `CONNECT`: `inspect` (TLS wird aufgebrochen, Requests einzeln geprüft) oder `passthrough`; bei Requests `noverify`, wenn das Upstream-Zertifikat nicht geprüft wurde (`upstream_tls_verify: false`) |
-| `stat` | status | Nur bei erlaubten Requests: HTTP-Status der Antwort |
-| `dur` | duration | Nur bei erlaubten Requests: Dauer bis zum Ende der Antwort |
-| `b` | bytes | Nur bei erlaubten Requests: Grösse des Response-Body in Bytes |
-| `cred` | credentials | Nur wenn injiziert: `token`, `cookie`, `token,cookie` oder bei anderem `Authorization`-Schema `authorization`; niemals die Credential-Werte |
-| `reason`, `phase`, `error`, … | | Zusätzliche Details, z. B. der Grund eines Deny (nicht bei `<default>`) |
+| `dec` | decision | `allow` / `deny` for the tunnel (`CONNECT`) or the single request, `unauth` (proxy auth failed); padded to the same width |
+| `clt` | client | authenticated client |
+| request (no key) | | `CONNECT host:port` or `METHOD scheme://host[:port]/path?query`; the port only if it differs from the default |
+| `rule` | | the rule that decided (`<default>` if none matches) |
+| `mcp` | | only for JSON-RPC bodies (MCP): method, for `tools/call` and `prompts/get` with the name (`tools/call:search`), `response` (the client's answer to a server request), `batch`; invalid names as `?`. Never arguments |
+| `tls` | | for `CONNECT`: `inspect` (TLS is broken up, requests checked one by one) or `passthrough`; for requests `noverify` if the upstream certificate was not verified (`upstream_tls_verify: false`) |
+| `stat` | status | only for allowed requests: HTTP status of the response |
+| `dur` | duration | only for allowed requests: time until the end of the response |
+| `b` | bytes | only for allowed requests: size of the response body in bytes |
+| `cred` | credentials | only if injected: `token`, `cookie`, `token,cookie`, or `authorization` for another `Authorization` scheme; never the credential values |
+| `reason`, `phase`, `error`, … | | additional details, e.g. the reason for a deny (not for `<default>`) |
 
-Erlaubte Requests werden erst geloggt, wenn sie abgeschlossen sind. Lange Streams (z. B. LLM-Antworten)
-erscheinen also erst am Ende. Bricht ein Request ab, steht `error=` statt `stat=` in der Zeile. Von der Query
-werden nur die Namen geloggt, die Werte nur mit `LOG_QUERY_VALUES=true`. Werte mit Leerzeichen stehen in
-Anführungszeichen, leere Felder werden weggelassen.
+Allowed requests are logged only when they are complete. Long streams (e.g. LLM responses) therefore appear only
+at the end. If a request is aborted, the line has `error=` instead of `stat=`. Of the query, only the names are
+logged, the values only with `LOG_QUERY_VALUES=true`. Values with spaces are quoted, empty fields are left out.
 
-`just logs` färbt `dec` ein und blendet die Verbindungsmeldungen von mitmproxy aus (`client/server
-connect/disconnect`, `Streaming response`). `just logs -a` zeigt alle Zeilen, `LOGS_HIDE` (Regex) legt fest,
-was ausgeblendet wird.
+`just logs` colors `dec` and hides mitmproxy's connection messages (`client/server connect/disconnect`,
+`Streaming response`). `just logs -a` shows all lines; `LOGS_HIDE` (regex) sets what is hidden.
 
-Der git-broker schreibt weiterhin JSON, mit `"component":"git-broker"` sowie `repo` und `operation`.
+The git broker writes JSON, with `"component":"git-broker"` as well as `repo` and `operation`.
 
-## Logdateien
+## Log files
 
-Zusätzlich zur Konsole (`abox logs`) schreiben egress-proxy und alle git-broker jede Zeile in eine
-Tagesdatei unter `$ABOX_STATE/logs/` (`abox denied --box <box>` wertet sie aus):
+In addition to the console (`abox logs`), egress-proxy and all git brokers write every line to a daily file under
+`$ABOX_STATE/logs/` (`abox denied --box <box>` evaluates them):
 
 ```text
 logs/egress-proxy-YYYY-MM-DD.log
 logs/git-broker-<name>-YYYY-MM-DD.log
 ```
 
-Jede Zeile beginnt mit Datum und Uhrzeit in der lokalen Zeitzone des Hosts. Bei mitmproxy-Zeilen folgt eine
-Spalte `conn=<Port>` (Client-Port, auf 5 Stellen aufgefüllt; leer bei Zeilen ohne Verbindung), danach die
-Meldung ohne mitmproxys eigenen `[Zeit][IP:Port]`-Präfix:
+Every line starts with date and time in the host's local time zone. mitmproxy lines are followed by a column
+`conn=<port>` (client port, padded to 5 digits; empty for lines without a connection), then the message without
+mitmproxy's own `[time][IP:port]` prefix:
 
 ```text
-2026-11-22T16:56:57 conn=57542 dec=allow  clt=home.claude CONNECT api.anthropic.com:443 rule=anthropic-api tls=inspect
-2026-11-22T16:56:57 conn=57542 dec=allow  clt=home.claude POST https://api.anthropic.com/v1/messages?beta rule=anthropic-api stat=200 dur=6.697s b=3821
-2026-11-22T16:56:58 conn=4000  dec=deny   clt=home.shell CONNECT www.srf.ch:443 rule=<default>
+2026-11-22T16:56:57 conn=57542 dec=allow  clt=mybox.claude CONNECT api.anthropic.com:443 rule=anthropic-api tls=inspect
+2026-11-22T16:56:57 conn=57542 dec=allow  clt=mybox.claude POST https://api.anthropic.com/v1/messages?beta rule=anthropic-api stat=200 dur=6.697s b=3821
+2026-11-22T16:56:58 conn=4000  dec=deny   clt=mybox.shell CONNECT www.example.org:443 rule=<default>
 ```
 
-Der Port fasst alle Zeilen einer Verbindung zusammen (`grep 'conn=57542 '`); die IP ist immer das Gateway des
-Container-Netzes und entfällt deshalb. Er wird nach dem Ende einer Verbindung wiederverwendet, eindeutig ist er
-also nur zusammen mit der Zeit. `client connect`/`client disconnect` stehen nur auf der Konsole. Die Dateien
-enthalten keine ANSI-Farbcodes; farbig ist `just logs`, im Editor z. B. über eine Log-Highlighter-Erweiterung.
-Die Zeitzone übernimmt das Justfile als POSIX-Regel aus `/etc/localtime`
-(inkl. Sommerzeit) und gibt sie den Containern als `TZ`. Sie gilt auch für die Uhrzeit, die mitmproxy auf der Konsole
-schreibt. Überschreiben mit `ABOX_TZ` in der Umgebung. Compose direkt (ohne Justfile) braucht `ABOX_HOME` und `ABOX_STATE` in der Umgebung und `--env-file`; die Zeitzone ist dann UTC. Dateien älter als `LOG_KEEP_DAYS` (`egress.env`, Default 30, `0` = alle behalten) werden beim
-Tageswechsel gelöscht. Das erledigt [proxy/logtee.py](proxy/logtee.py), das die Ausgabe der Container über
-eine Named Pipe liest. mitmdump bzw. sshd bleiben PID 1. Ist das Log-Verzeichnis nicht beschreibbar, läuft das Logging
-mit einer Warnung nur auf der Konsole weiter. Nach Änderungen an `logtee.py` braucht der Broker
-`just git-broker-build && just recreate`.
+The port groups all lines of a connection (`grep 'conn=57542 '`); the IP is always the gateway of the container
+network and is therefore left out. The port is reused after a connection ends, so it is unique only together with
+the time. `client connect`/`client disconnect` appear only on the console. The files contain no ANSI color codes;
+`just logs` is colored, in an editor e.g. through a log highlighter extension. The Justfile takes the time zone
+as a POSIX rule from `/etc/localtime` (incl. daylight saving time) and passes it to the containers as `TZ`. It
+also applies to the time mitmproxy writes on the console. Override it with `ABOX_TZ` in the environment. Compose
+used directly (without the Justfile) needs `ABOX_HOME` and `ABOX_STATE` in the environment and `--env-file`; the
+time zone is then UTC. Files older than `LOG_KEEP_DAYS` (`egress.env`, default 30, `0` = keep all) are deleted at
+the change of day. [proxy/logtee.py](proxy/logtee.py) does this; it reads the containers' output through a named
+pipe. mitmdump or sshd stays PID 1. If the log directory is not writable, logging continues on the console only,
+with a warning. After changes to `logtee.py`, the broker needs `just git-broker-build && just recreate`.
 
-## Entwicklung (egress/Justfile)
+## Development (egress/Justfile)
 
-Allgemeines (Schichten, Vertrag mit der CLI, Worktree, Container-Mounts): [../docs/development.md](../docs/development.md).
-Die Rezepte gelten im Ordner `egress/` (`cd egress && just`; vom Root aus `just --justfile egress/Justfile <rezept>`).
-Sie lesen `ABOX_HOME` und `ABOX_STATE` aus der Umgebung (Defaults wie die CLI).
+General topics (layers, contract with the CLI, worktree, container mounts, git brokers):
+[../docs/development.md](../docs/development.md). The recipes run in the folder `egress/` (`cd egress && just`;
+from the root `just --justfile egress/Justfile <recipe>`). They read `ABOX_HOME` and `ABOX_STATE` from the
+environment (same defaults as the CLI).
 
 ```sh
-just init                                         # egress.env und Git-Policies in ABOX_HOME aus den Vorlagen (bestehende bleiben)
-just ca                                           # Root-CA + Intermediate-CA in $ABOX_STATE/secrets/egress/pki/
-just add-client vm-agent-01 --group agents        # gibt den Token EINMALIG aus
-just check                                        # Policy + Clients validieren
-just eval … | git-eval …                          # Requests bzw. Git-Zugriffe gegen die Policies prüfen
+just init                                         # egress.env, brokers.conf and git policies in ABOX_HOME from the templates (existing ones stay)
+just ca                                           # root CA + intermediate CA in $ABOX_STATE/secrets/egress/pki/
+just add-client vm-agent-01 --group agents        # prints the token ONCE
+just check                                        # validate policy + clients
+just eval … | git-eval …                          # check requests or git access against the policies
 just start | stop | down | recreate | recreate-proxy
-just ensure-running                               # Bei Bedarf starten und Erreichbarkeit prüfen
-just curl vm-agent-01 <token> https://example.com # Testrequest
-just logs                                         # Audit-Log (-a: alle Zeilen)
+just ensure-running                               # start if needed and check reachability
+just curl vm-agent-01 <token> https://example.com # test request
+just logs                                         # audit log (-a: all lines)
 just status [-v] | versions | update [--latest]
-just lab | lab-cred | lab-logs | lab-stop         # MCP-Lab
-just test                                         # Unit-Tests der Engine + End-to-End (echter mitmdump, lokaler HTTPS-Upstream, curl)
+just lab | lab-cred | lab-logs | lab-stop         # MCP lab
+just test                                         # unit tests of the engine + end-to-end (real mitmdump, local HTTPS upstream, curl)
 ```
 
-`policyctl` läuft über `just` im mitmproxy-Image, lokal ist also kein Python nötig. Änderungen an `proxy/*.py`
-brauchen `just recreate`, am Broker `just git-broker-build && just recreate`.
+`policyctl` runs through `just` in the mitmproxy image, so no local Python is needed. Changes to `proxy/*.py` need
+`just recreate`, changes to the broker `just git-broker-build && just recreate`.

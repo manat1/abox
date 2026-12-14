@@ -131,8 +131,8 @@ just test                 # all tests (repository root)
 just migrate [<dir>]      # copy configuration and secrets of an old working copy to ABOX_HOME/ABOX_STATE
 ```
 
-Details on the building blocks: [box/README.md](../box/README.md#teil-2-entwicklung-boxjustfile) and
-[egress/README.md](../egress/README.md#entwicklung-egressjustfile).
+Details on the building blocks: [box/README.md](../box/README.md#part-2-development-boxjustfile) and
+[egress/README.md](../egress/README.md#development-egressjustfile).
 
 ## Tests
 

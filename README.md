@@ -233,7 +233,7 @@ egress CA, the broker keys and image, and starts the containers. Then check:
 - `POLICY_*` in `egress.env`, e.g. `POLICY_GITHUB_OWNER`: your namespaces, used in the git policies.
 - `git/brokers.conf`: the git servers, see [Git access via the broker](#git-access-via-the-broker).
 
-Details: [egress/README.md](egress/README.md#einrichten).
+Details: [egress/README.md](egress/README.md#setup).
 
 ### Corporate CAs
 
@@ -269,7 +269,7 @@ abox cred list --box mybox                    # hosts only, never values
 abox cred rm --box mybox --host api.example.com
 ```
 
-A credential also needs an allow rule for its host. Details: [egress/README.md](egress/README.md#lokale-credentials).
+A credential also needs an allow rule for its host. Details: [egress/README.md](egress/README.md#local-credentials).
 
 ### Git access via the broker
 
@@ -303,7 +303,7 @@ gitlab    git@gitlab.example.com:2222     2223    git-policy-gitlab.yaml
    `GIT_HOSTS="github.com=2222"` in `box.env` (`host=<listen port>`).
 
 All brokers share one SSH host key, so the boxes pin only one key. Remote URLs stay unchanged
-(`git@github.com:owner/repo.git`). Details: [egress/README.md](egress/README.md#git-über-ssh-git-broker).
+(`git@github.com:owner/repo.git`). Details: [egress/README.md](egress/README.md#git-over-ssh-git-broker).
 
 ### SSH access to the MicroVM
 
@@ -483,7 +483,7 @@ abox update --box mybox --recreate   # new VM from a fresh base image
 ```
 
 `--recreate` deletes the VM including its local data and agent logins. Workspace and secrets stay. Details:
-[box/README.md](box/README.md#box-aktualisieren).
+[box/README.md](box/README.md#updating-a-box).
 
 ### Updating proxy and broker
 
@@ -572,7 +572,7 @@ released identities. It removes `Set-Cookie` from those responses. The agent wor
 - `Proxy-Authorization` is sent in clear text between VM and proxy (local network only).
 - WebSocket messages and form bodies are not inspected.
 
-Details: [box/README.md](box/README.md#sicherheitsmodell), [egress/README.md](egress/README.md#bekannte-grenzen).
+Details: [box/README.md](box/README.md#security-model), [egress/README.md](egress/README.md#known-limits).
 
 ## Further documentation
 

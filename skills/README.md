@@ -1,27 +1,26 @@
 # abox: Skills (skills/)
 
-Skills für die Agents in den Boxen. Defaults liegen im Repository unter `skills/`, eigene unter
-`$ABOX_HOME/skills/` (gleicher Aufbau; ein eigener Skill ersetzt einen gleichnamigen Default). Jede Box wählt
-ihre Skills selbst aus (`SKILLS` in `$ABOX_HOME/boxes/<box>/box.env`). `abox up` und `abox update` installieren
-sie in die VM.
+Skills for the agents in the boxes. Defaults are in the repository under `skills/`, own skills under
+`$ABOX_HOME/skills/` (same layout; an own skill replaces a default of the same name). Each box selects its
+skills (`SKILLS` in `$ABOX_HOME/boxes/<box>/box.env`). `abox up` and `abox update` install them into the VM.
 
 ```text
 skills/
 ├── README.md
 └── <name>/
-    ├── SKILL.md          Frontmatter (name, description) + Anleitung für den Agent
-    ├── references/…      optional: weitere Dokumente, die SKILL.md nennt
-    └── scripts/…         optional: Skripte (laufen als User agent, mit den Rechten des Agents)
+    ├── SKILL.md          front matter (name, description) + instructions for the agent
+    ├── references/…      optional: further documents that SKILL.md refers to
+    └── scripts/…         optional: scripts (run as user agent, with the agent's rights)
 ```
 
-| Skill | Agents | Zweck |
+| Skill | Agents | Purpose |
 | --- | --- | --- |
-| [abox-environment](abox-environment/SKILL.md) | alle | Regeln der Box: egress-proxy, TLS, kein sudo, Git-Broker, Docker |
+| [abox-environment](abox-environment/SKILL.md) | all | rules of the box: egress proxy, TLS, no sudo, git broker, Docker |
 
 ## Format
 
-Skills folgen dem offenen [Agent-Skills-Format](https://agentskills.io), das Claude Code, Copilot CLI
-und pi lesen. Ein Skill gilt damit für alle Agents.
+Skills follow the open [Agent Skills format](https://agentskills.io), which Claude Code, Copilot CLI and pi
+read. A skill therefore works for all agents.
 
 ```markdown
 ---
@@ -34,30 +33,29 @@ description: >
 List the commits since the last tag and group them into features and fixes.
 ```
 
-- `name` ist gleich dem Ordnernamen: Kleinbuchstaben, Ziffern, einzelne Bindestriche, höchstens 64 Zeichen.
-- `description` ist Pflicht und hat höchstens 1024 Zeichen. Der Agent wählt den Skill anhand dieses
-  Texts, deshalb sollte sie sagen, was der Skill tut **und wann** er greift.
-- Wenn ein Skill nur für bestimmte Agents gedacht ist, steht das im Frontmatter. `abox` lehnt ihn dann für
-  Boxen mit einem anderen Agent ab:
+- `name` equals the folder name: lowercase letters, digits, single hyphens, at most 64 characters.
+- `description` is required, at most 1024 characters. The agent selects the skill by this text, so it should
+  say what the skill does **and when** it applies.
+- If a skill is meant only for certain agents, the front matter says so. `abox` then rejects it for boxes with
+  another agent:
 
   ```yaml
   metadata:
     abox-agents: claude pi
   ```
 
-- Das Frontmatter liest `box/skills.py` mit einem einfachen YAML-Parser. Er versteht `key: value` (auch
-  in Anführungszeichen und über mehrere Zeilen), `|`/`>`-Blöcke und eine verschachtelte Ebene unter
-  `metadata:` (Block-Schreibweise, nicht `{…}`).
-- Nur normale Dateien sind erlaubt, keine Symlinks, höchstens 10 MiB pro Box. Editor- und OS-Reste
-  (`.DS_Store`, `__pycache__`, `*~`, …) werden nicht mitkopiert.
-- Keine Secrets: Skills werden in die VM kopiert. Firmenspezifische Skills gehören nach `$ABOX_HOME/skills/`,
-  nicht ins Repository.
-- Ordner, die mit `_` oder `.` beginnen, gelten nicht als Skill (z. B. für Entwürfe oder Vorlagen).
+- `box/skills.py` reads the front matter with a simple YAML parser. It understands `key: value` (also quoted
+  and across lines), `|`/`>` blocks and one nested level under `metadata:` (block style, not `{…}`).
+- Only regular files, no symlinks, at most 10 MiB per box. Editor and OS leftovers (`.DS_Store`,
+  `__pycache__`, `*~`, …) are not copied.
+- No secrets: skills are copied into the VM. Company-specific skills belong in `$ABOX_HOME/skills/`, not in the
+  repository.
+- Folders starting with `_` or `.` are not skills (e.g. for drafts or templates).
 
-`abox skills` listet alle Skills mit ihrer Herkunft (`FROM`: `own` oder `abox`), `abox up --box <box>` prüft die
-Auswahl. Für die Entwicklung prüft `just test` (Repository-Root) die Skills des Repositorys.
+`abox skills` lists all skills with their source (`FROM`: `own` or `abox`), `abox up --box <box>` checks the
+selection. For development, `just test` (repository root) checks the repository's skills.
 
-## Einer Box zuweisen
+## Assigning skills to a box
 
 ```sh
 # $ABOX_HOME/boxes/<box>/box.env
@@ -65,37 +63,36 @@ SKILLS="abox-environment"
 ```
 
 ```sh
-abox skills --box <box>  # verfügbar / gewählt (*) / in der VM installiert, Projekt-Skills im Workspace
-abox up --box <box>      # installiert die gewählten Skills (auch: abox update --box <box>)
+abox skills --box <box>  # available / selected (*) / installed in the VM, project skills in the workspace
+abox up --box <box>      # installs the selected skills (also: abox update --box <box>)
 ```
 
-Eine Änderung an `SKILLS` oder an einem Skill übernimmt `abox up --box <box>`, ein Neustart der VM ist nicht
-nötig. Ein laufender Agent sieht neue Skills erst nach seinem Neustart (oder mit `/reload` u. Ä.).
-`abox check --box <box>` meldet, wenn die VM nicht die gewählten Skills hat.
+`abox up --box <box>` applies a change of `SKILLS` or of a skill; the VM need not restart. A running agent sees
+new skills only after its restart (or with `/reload` and the like). `abox check --box <box>` reports when the VM
+does not have the selected skills.
 
-## In der VM
+## In the VM
 
 ```text
-/opt/abox/skills/<name>/       root:root, für den Agent nur lesbar
-/opt/abox/skills/.abox-sha256  Hash der installierten Auswahl (agentctl skills hash)
+/opt/abox/skills/<name>/       root:root, read-only for the agent
+/opt/abox/skills/.abox-sha256  hash of the installed selection (agentctl skills hash)
 ~agent/.claude/skills/<name>   -> /opt/abox/skills/<name>  (claude)
 ~agent/.copilot/skills/<name>  -> /opt/abox/skills/<name>  (copilot)
 ~agent/.pi/agent/skills/<name> -> /opt/abox/skills/<name>  (pi)
 ```
 
-- Der Agent kann die Skills nicht verändern, eine Prompt-Injection kann sich also nicht in einem Skill
-  festsetzen. Einen Symlink kann er löschen. `abox check` meldet das, `abox up` legt ihn neu an.
-- Symlinks, die nicht auf `/opt/abox/skills` zeigen, und eigene Skills des Agents im selben Ordner lässt
-  `agentctl skills sync` stehen. Hat ein eigener Skill denselben Namen wie ein Box-Skill, wird dieser nicht
-  verlinkt (Warnung).
-- Skripte eines Skills laufen als `agent`, mit dem Proxy-Token des Agents und hinter der Firewall. Braucht
-  ein Skill weitere Hosts, stehen sie in seiner `SKILL.md`. Freigeschaltet werden sie bewusst mit
-  `abox policy --box <box>`, nie automatisch. Dasselbe gilt für Pakete: `provision.sh` bzw. der Box-Administrator
-  installiert sie.
+- The agent cannot change the skills, so a prompt injection cannot persist in a skill. It can delete a
+  symlink; `abox check` reports it, `abox up` creates it again.
+- `agentctl skills sync` leaves symlinks that do not point to `/opt/abox/skills` and the agent's own skills in
+  the same folder alone. If an own skill has the same name as a box skill, the box skill is not linked
+  (warning).
+- A skill's scripts run as `agent`, with the agent's proxy token and behind the firewall. If a skill needs
+  more hosts, its `SKILL.md` lists them. They are allowed deliberately with `abox policy --box <box>`, never
+  automatically. The same applies to packages: `provision.sh` or the box administrator installs them.
 
-## Projekt-Skills im Workspace
+## Project skills in the workspace
 
-Agents laden zusätzlich Skills aus den Projekten in `/workspace`, z. B. `.claude/skills/` (Claude Code, Copilot),
-`.github/skills/` und `.agents/skills/` (Copilot), `.pi/skills/` und `.agents/skills/` (pi). Diese Skills
-verwaltet abox nicht und verhindert sie nicht. `abox check --box <box>` und `abox skills --box <box>` melden sie
-und weisen auf Namen hin, die auch ein Box-Skill trägt.
+Agents also load skills from the projects in `/workspace`, e.g. `.claude/skills/` (Claude Code, Copilot),
+`.github/skills/` and `.agents/skills/` (Copilot), `.pi/skills/` and `.agents/skills/` (pi). abox neither
+manages nor prevents these skills. `abox check --box <box>` and `abox skills --box <box>` report them and point
+out names that a box skill also has.

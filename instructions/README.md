@@ -1,74 +1,73 @@
-# abox: Instruktionen (instructions/)
+# abox: Instructions (instructions/)
 
-Globale Instruktionen für die Agents in den Boxen: Regeln, die bei **jeder** Anfrage gelten. Jede Box wählt
-eine Basis und ihre Erweiterungen (`INSTRUCTIONS` in `$ABOX_HOME/boxes/<box>/box.env`). `abox up` und `abox update`
-fügen sie zu einer Datei zusammen und installieren sie als persönliche Instruktionen des Box-Agents.
+Global instructions for the agents in the boxes: rules that apply to **every** request. Each box selects a base
+and its extensions (`INSTRUCTIONS` in `$ABOX_HOME/boxes/<box>/box.env`). `abox up` and `abox update` join them
+into one file and install it as the personal instructions of the box agent.
 
-| Ort | Inhalt |
+| Location | Content |
 | --- | --- |
-| [base.md](base.md) (Repository) | Basis für alle Boxen: Arbeitsweise, Qualität, Sicherheit, Git, Kommunikation, Umgebung |
-| `$ABOX_HOME/instructions/<name>.md` | eigene Erweiterungen (z. B. `work.md`, `private.md` für die gleichnamigen Boxen); eine eigene `base.md` ersetzt die des Repositorys |
+| [base.md](base.md) (repository) | base for all boxes: way of working, quality, security, Git, communication, environment |
+| `$ABOX_HOME/instructions/<name>.md` | own extensions (e.g. `work.md`, `private.md` for the boxes of the same name); an own `base.md` replaces the repository's |
 
-`abox instructions` zeigt in der Spalte `FROM`, woher eine Datei kommt (`own` oder `abox`).
+`abox instructions` shows in the column `FROM` where a file comes from (`own` or `abox`).
 
-## Basis und Box-Erweiterung
+## Base and box extensions
 
 ```sh
 # $ABOX_HOME/boxes/<box>/box.env
 INSTRUCTIONS="base work"
 ```
 
-Die Dateien werden **in dieser Reihenfolge** aneinandergehängt, unter einer Kopfzeile, die ihre Quellen nennt:
-zuerst die Basis, dann die Erweiterungen. Eine Erweiterung ergänzt die Basis. Sie sollte ihr nicht
-widersprechen, denn bei widersprüchlichen Regeln verhält sich ein Agent unvorhersehbar. Muss eine Box
-strenger oder lockerer sein, formuliert die Erweiterung das ausdrücklich ("In this box, … instead of …").
+The files are joined **in this order**, below a header line that names their sources: the base first, then
+the extensions. An extension adds to the base. It should not contradict it, because an agent behaves
+unpredictably with contradicting rules. If a box must be stricter or looser, the extension says so explicitly
+("In this box, … instead of …").
 
-Neue Boxen bekommen von `abox new` die Zeile `INSTRUCTIONS="base"`.
+New boxes get the line `INSTRUCTIONS="base"` from `abox new`.
 
 ```sh
-abox instructions                     # alle Dateien mit Länge
-abox instructions --box <box>         # gewählt (*), in der VM installiert, Projekt-Dateien im Workspace
-abox instructions --box <box> --show  # die zusammengesetzte Datei, die der Agent bekommt
-abox up --box <box>                   # installieren (auch: abox update --box <box>)
+abox instructions                     # all files with their length
+abox instructions --box <box>         # selected (*), installed in the VM, project files in the workspace
+abox instructions --box <box> --show  # the joined file the agent gets
+abox up --box <box>                   # install (also: abox update --box <box>)
 ```
 
-Ein laufender Agent liest die Instruktionen erst beim nächsten Start.
+A running agent reads the instructions only at its next start.
 
-## Regeln für die Dateien
+## Rules for the files
 
-- Dateiname `<name>.md` in Kleinbuchstaben, Ziffern und Bindestrichen. `README.md` und Dateien mit `_` am
-  Anfang gelten nicht als Instruktion (z. B. für Entwürfe).
-- Markdown, UTF-8, keine Symlinks, zusammen höchstens 64 KiB.
-- **Kurz halten:** Die Datei wird bei jeder Anfrage mitgeladen. Ab 80 Zeilen weist `abox instructions`
-  darauf hin, und `just test` verlangt das für `base.md`. Ausführliche Abläufe gehören in einen Skill
-  ([../skills/](../skills)), die Instruktion verweist dann nur darauf.
-- Geschrieben für den Agent, deshalb auf Englisch. Die Sprache, in der er mit dir spricht, legt
-  `base.md` fest.
-- Keine Secrets: Die Dateien werden in die VM kopiert, die des Repositorys sind zudem im Git.
+- File name `<name>.md` with lowercase letters, digits and hyphens. `README.md` and files starting with `_`
+  are not instructions (e.g. for drafts).
+- Markdown, UTF-8, no symlinks, at most 64 KiB in total.
+- **Keep them short:** the file is loaded with every request. From 80 lines on, `abox instructions` points
+  this out, and `just test` requires it for `base.md`. Detailed procedures belong in a skill
+  ([../skills/](../skills)); the instruction only refers to it.
+- Written for the agent, therefore in English. `base.md` sets the language in which the agent talks to you.
+- No secrets: the files are copied into the VM, and those of the repository are in Git.
 
-`abox up --box <box>` und `abox check --box <box>` prüfen die Auswahl der Box. Für die Entwicklung prüft `just test`
-(Repository-Root) die Dateien des Repositorys.
+`abox up --box <box>` and `abox check --box <box>` check the box's selection. For development, `just test`
+(repository root) checks the repository's files.
 
-## In der VM
+## In the VM
 
 ```text
-/opt/abox/instructions/AGENTS.md      root:root 0644, die zusammengesetzte Datei (für den Agent nur lesbar)
-/opt/abox/instructions/.abox-sha256   Hash (agentctl instructions hash)
+/opt/abox/instructions/AGENTS.md      root:root 0644, the joined file (read-only for the agent)
+/opt/abox/instructions/.abox-sha256   hash (agentctl instructions hash)
 ~agent/.claude/CLAUDE.md               -> /opt/abox/instructions/AGENTS.md  (claude)
 ~agent/.copilot/copilot-instructions.md -> …                               (copilot)
 ~agent/.pi/agent/AGENTS.md             -> …                               (pi)
 ```
 
-- Der Agent kann die Instruktionen nicht verändern. Den Symlink kann er löschen, dann meldet `abox check`
-  das und `abox up` legt ihn neu an.
-- Liegt an dieser Stelle schon eine **eigene Datei** (z. B. eine von Hand angelegte `~/.claude/CLAUDE.md`),
-  wird sie nicht überschrieben. `agentctl instructions sync` warnt dann, und `abox check` meldet "NOT LINKED".
-  Übernimm ihren Inhalt in eine Datei hier, lösche sie in der VM und führe `abox up --box <box>` aus.
-- Bei pi hat `~/.pi/agent/AGENTS.override.md` Vorrang. `abox check` meldet eine solche Datei als "OVERRIDDEN".
+- The agent cannot change the instructions. It can delete the symlink; `abox check` then reports it and
+  `abox up` creates it again.
+- If an **own file** already exists at this place (e.g. a hand-made `~/.claude/CLAUDE.md`), it is not
+  overwritten. `agentctl instructions sync` then warns, and `abox check` reports "NOT LINKED". Move its
+  content into a file here, delete it in the VM and run `abox up --box <box>`.
+- With pi, `~/.pi/agent/AGENTS.override.md` takes precedence. `abox check` reports such a file as "OVERRIDDEN".
 
-## Projekt-Instruktionen im Workspace
+## Project instructions in the workspace
 
-Zusätzlich lesen die Agents Instruktionen aus den Projekten in `/workspace`: `CLAUDE.md` und `.claude/rules/`
-(Claude Code), `.github/copilot-instructions.md`, `AGENTS.md`, `CLAUDE.md` und `.github/instructions/`
-(Copilot), `AGENTS.md` und `CLAUDE.md` (pi). abox verwaltet sie nicht und verhindert sie nicht.
-`abox check --box <box>` und `abox instructions --box <box>` melden sie.
+The agents also read instructions from the projects in `/workspace`: `CLAUDE.md` and `.claude/rules/`
+(Claude Code), `.github/copilot-instructions.md`, `AGENTS.md`, `CLAUDE.md` and `.github/instructions/`
+(Copilot), `AGENTS.md` and `CLAUDE.md` (pi). abox neither manages nor prevents them.
+`abox check --box <box>` and `abox instructions --box <box>` report them.
