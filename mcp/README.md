@@ -1,60 +1,59 @@
-# abox: MCP-Server (mcp/)
+# abox: MCP servers (mcp/)
 
-Remote-MCP-Server (Streamable HTTP) für die Agents in den Boxen. Jede Box wählt ihre Server
-(`MCP_SERVERS` in `$ABOX_HOME/boxes/<box>/box.env`). `abox up` und `abox update` schreiben daraus die MCP-Konfiguration
-des Box-Agents, root-eigen und **ohne Secrets**. Was der Agent damit tun darf, entscheidet allein der
-egress-proxy:
+Remote MCP servers (Streamable HTTP) for the agents in the boxes. Each box selects its servers
+(`MCP_SERVERS` in `$ABOX_HOME/boxes/<box>/box.env`). `abox up` and `abox update` write the MCP configuration of
+the box agent from them, owned by root and **without secrets**. What the agent may do with them is decided by
+the egress proxy alone:
 
-| Was | Wo | Befehl |
+| What | Where | Command |
 | --- | --- | --- |
-| Server (URL, Beschreibung) | `$ABOX_HOME/mcp/<name>.yaml` (eigene), `mcp/` im Repository (Defaults) | `abox mcp` |
-| Auswahl pro Box | `MCP_SERVERS="name ..."` in `$ABOX_HOME/boxes/<box>/box.env` | `abox up --box <box>` |
-| Erlaubte Requests und Tools | `$ABOX_HOME/boxes/<box>/policy.yaml` (von Hand, pro Box) | `abox policy --box <box>` |
-| Token des Servers | Proxy (`$ABOX_STATE/credentials/`), nie in der Box | `abox cred add --box <box>` |
+| server (URL, description) | `$ABOX_HOME/mcp/<name>.yaml` (own), `mcp/` in the repository (defaults) | `abox mcp` |
+| selection per box | `MCP_SERVERS="name ..."` in `$ABOX_HOME/boxes/<box>/box.env` | `abox up --box <box>` |
+| allowed requests and tools | `$ABOX_HOME/boxes/<box>/policy.yaml` (by hand, per box) | `abox policy --box <box>` |
+| token of the server | proxy (`$ABOX_STATE/credentials/`), never in the box | `abox cred add --box <box>` |
 
-Das Repository liefert derzeit keine Server mit; Server einer Firma oder eines Teams gehören nach
-`$ABOX_HOME/mcp/`. Ein eigener Server ersetzt einen gleichnamigen Default.
+The repository currently ships no servers; servers of a company or a team belong in `$ABOX_HOME/mcp/`. An own
+server replaces a default of the same name.
 
-## Server-Datei
+## Server file
 
-Flach `key: value` (eine YAML-Teilmenge ohne Verschachtelung, damit sie ohne YAML-Bibliothek lesbar ist):
+Flat `key: value` (a YAML subset without nesting, so it can be read without a YAML library):
 
 ```yaml
 # $ABOX_HOME/mcp/outline-wiki.yaml
-url: https://wiki.example.com/mcp                       # Pflicht: Streamable HTTP, nur https, ohne Query
-description: Outline wiki of the team - search and read documents  # optional, eine Zeile, für den Agent
-exposure: direct                                         # optional, nur pi: codemode (Default) | deferred | direct | hidden
+url: https://wiki.example.com/mcp                       # required: Streamable HTTP, https only, no query
+description: Outline wiki of the team - search and read documents  # optional, one line, for the agent
+exposure: direct                                         # optional, pi only: codemode (default) | deferred | direct | hidden
 ```
 
-`exposure` bestimmt bei pi, wie die Tools zum Modell kommen. Mit `codemode` (Default von pi) muss das Modell ein
-Skript schreiben, das die Tools sucht und aufruft; lokale Modelle (z. B. über oMLX) scheitern daran oft.
-`direct` deklariert die Tools wie eingebaute Tools, geeignet für Server mit wenigen Tools. copilot und claude
-ignorieren den Schlüssel.
+`exposure` decides how pi passes the tools to the model. With `codemode` (pi's default), the model must write a
+script that finds and calls the tools; local models (e.g. via oMLX) often fail at this. `direct` declares the
+tools like built-in tools, suitable for servers with few tools. copilot and claude ignore the key.
 
-Der Dateiname ist der Server-Name (`a-z`, `0-9`, `-`), unter dem der Agent die Tools sieht, z. B.
-`mcp__outline-wiki__search_documents`. Header, Tokens oder OAuth-Einstellungen gibt es bewusst nicht.
+The file name is the server name (`a-z`, `0-9`, `-`) under which the agent sees the tools, e.g.
+`mcp__outline-wiki__search_documents`. There are deliberately no headers, tokens or OAuth settings.
 
-## Einen Server in eine Box bringen
+## Bringing a server into a box
 
 ```sh
-# 1. Server definieren: $ABOX_HOME/mcp/<name>.yaml (siehe oben)
-# 2. Auswählen: in $ABOX_HOME/boxes/<box>/box.env
+# 1. Define the server: $ABOX_HOME/mcp/<name>.yaml (see above)
+# 2. Select it: in $ABOX_HOME/boxes/<box>/box.env
 MCP_SERVERS="outline-wiki"
-# 3. Regel für den Box-Agent: abox policy --box <box> (Vorlage unten)
-# 4. Token: abox cred add --box <box>, API-Key kopieren, Enter, Host eingeben
-# 5. Installieren und prüfen
+# 3. Rule for the box agent: abox policy --box <box> (template below)
+# 4. Token: abox cred add --box <box>, copy the API key, Enter, enter the host
+# 5. Install and check
 abox up --box <box>
 abox mcp --box <box>
 ```
 
-`abox mcp --box <box>` zeigt pro Server, ob die Box-Policy dem Agent `initialize` erlaubt und ob der Proxy einen
-Token für ihn hat. `abox check --box <box>` prüft dasselbe und meldet einen Fehler, wenn etwas fehlt.
+`abox mcp --box <box>` shows per server whether the box policy allows `initialize` for the agent and whether the
+proxy has a token for it. `abox check --box <box>` checks the same and reports an error if something is missing.
 
-### Policy-Vorlage
+### Policy template
 
-Zuerst im MCP-Lab erkunden (`cd egress && just lab`, siehe
-[../egress/README.md](../egress/README.md#mcp-lab-mcp-inspector)): Welche Methoden und Tools braucht es?
-`just lab-logs` zeigt sie als `mcp=<Methode>[:<Tool>]`. Dann in `$ABOX_HOME/boxes/<box>/policy.yaml`:
+Explore in the MCP lab first (`cd egress && just lab`, see
+[../egress/README.md](../egress/README.md#mcp-lab-mcp-inspector)): which methods and tools are needed?
+`just lab-logs` shows them as `mcp=<method>[:<tool>]`. Then in `$ABOX_HOME/boxes/<box>/policy.yaml`:
 
 ```yaml
   # MCP protocol: handshake, lists, notifications, ping (no tool calls).
@@ -92,42 +91,42 @@ Zuerst im MCP-Lab erkunden (`cd egress && just lab`, siehe
     action: allow
 ```
 
-Prüfen ohne Agent: `cd egress && just eval --client <box>.<agent> POST https://wiki.example.com/mcp
---json '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_documents"}}'`. Ein nicht
-freigegebenes Tool beantwortet der Proxy mit 403; der Agent sieht einen Fehler beim Aufruf. Abgelehnte
-Aufrufe stehen in `abox denied --box <box>` und in `abox logs --box <box>` (mit `mcp=tools/call:<tool>`).
+Check without an agent: `cd egress && just eval --client <box>.<agent> POST https://wiki.example.com/mcp
+--json '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_documents"}}'`. The proxy answers a
+tool that is not allowed with 403; the agent sees an error on the call. Denied calls appear in
+`abox denied --box <box>` and in `abox logs --box <box>` (with `mcp=tools/call:<tool>`).
 
 ### Token
 
-Ein Credential-Profil gilt pro Host. Nutzt nur die Box den Server: `abox cred add --box <box>`. Nutzen ihn auch das
-MCP-Lab oder eine andere Box mit demselben Key: `cd egress && just credentials` und alle Clients freigeben
-(z. B. `mcp-lab.inspector,mybox.pi`).
+A credential profile applies per host. If only the box uses the server: `abox cred add --box <box>`. If the MCP
+lab or another box also uses it with the same key: `cd egress && just credentials` and allow all clients
+(e.g. `mcp-lab.inspector,mybox.pi`).
 
-## Was in der Box landet
+## What ends up in the box
 
-| Agent | Datei | Format |
+| Agent | File | Format |
 | --- | --- | --- |
 | pi | `~/.pi/agent/mcp.json` → `/opt/abox/mcp/mcp.json` | `{"mcpServers": {"<name>": {"url": …, "description": …}}}` |
 | copilot | `~/.copilot/mcp-config.json` → `/opt/abox/mcp/mcp.json` | `{"type": "http", "url": …, "tools": ["*"]}` |
-| claude | `/etc/claude-code/managed-mcp.json` → `/opt/abox/mcp/mcp.json` | `{"type": "http", "url": …}`; Managed-Konfiguration: Claude Code nutzt nur diese Server, auch in VS Code |
+| claude | `/etc/claude-code/managed-mcp.json` → `/opt/abox/mcp/mcp.json` | `{"type": "http", "url": …}`; managed configuration: Claude Code uses only these servers, also in VS Code |
 
-- Keine Header: Der Proxy setzt den Token ein, der Server antwortet deshalb nie mit 401, und kein Agent
-  startet einen OAuth-Flow.
-- Root-eigen und für den Agent nur lesbar. Einstellungen, die ein Agent in diese Datei schreiben möchte (bei pi
-  z. B. die Exposure aus `/mcp`), lassen sich nicht speichern. Eine eigene Datei des Agents an dieser Stelle
-  ersetzt abox nicht (`agentctl mcp list` meldet sie); ihre Server gehören hierher.
-- Durchgesetzt wird im Proxy: Ein Server, den sich ein Agent selbst einträgt, scheitert an der Policy.
+- No headers: the proxy injects the token, so the server never answers with 401 and no agent starts an OAuth
+  flow.
+- Owned by root and read-only for the agent. Settings an agent wants to write into this file (with pi e.g. the
+  exposure from `/mcp`) cannot be saved. abox does not replace an own file of the agent at this place
+  (`agentctl mcp list` reports it); its servers belong here.
+- Enforcement happens in the proxy: a server that an agent adds by itself fails at the policy.
 
 ```sh
-abox mcp                     # alle Server (eigene und Defaults)
-abox mcp --box <box>         # gewählt (*), in der VM installiert, Policy und Token pro Server
-abox mcp --box <box> --show  # die Konfiguration, die der Agent bekommt
+abox mcp                     # all servers (own and defaults)
+abox mcp --box <box>         # selected (*), installed in the VM, policy and token per server
+abox mcp --box <box> --show  # the configuration the agent gets
 ```
 
-## Grenzen
+## Limits
 
-- Nur Remote-Server über Streamable HTTP. Lokale stdio-Server kann ein Agent selbst starten; ihr Netzverkehr
-  läuft wie jeder andere über den Proxy.
-- MCP in den VS-Code-Erweiterungen (eigene `mcp.json` von VS Code) wird nicht verwaltet, ausser bei Claude Code
-  über die Managed-Datei.
-- Antworten der Server werden nicht inspiziert (Tool-Resultate, Prompt-Injection).
+- Only remote servers over Streamable HTTP. An agent can start local stdio servers itself; their network
+  traffic goes through the proxy like any other.
+- MCP in the VS Code extensions (VS Code's own `mcp.json`) is not managed, except for Claude Code through the
+  managed file.
+- Server responses are not inspected (tool results, prompt injection).
