@@ -1,0 +1,621 @@
+# Egress proxy of abox: cd egress && just (or just --justfile egress/Justfile …).
+#
+# Development tool and building blocks of the abox CLI. Recipes in group "cli" are the interface of scripts/abox-core
+# (and the other recipes called from box/Justfile): renaming them or changing their arguments needs the same change
+# there; just test checks that every recipe called exists (tests/test_cli_contract.py).
+project_dir := source_directory()
+root_dir := parent_directory(project_dir)
+# Own configuration and secrets/runtime data live outside the repository (same defaults: scripts/abox,
+# box/abox_paths.py); exported for compose.yaml and the Python tools.
+export ABOX_HOME := env("ABOX_HOME", home_directory() / ".config" / "abox")
+export ABOX_STATE := env("ABOX_STATE", home_directory() / ".local" / "state" / "abox")
+# Tool rules of abox (repository); policy.yaml includes the own rules ($ABOX_HOME/policy) and the box policies.
+policy_dir := root_dir / "policy"
+site_dir := ABOX_HOME / "policy"
+boxes_dir := ABOX_HOME / "boxes"
+# Git brokers (brokers.conf) and their policies, corporate CAs for upstream TLS, settings (was egress/.env).
+git_dir := ABOX_HOME / "git"
+brokers_conf := git_dir / "brokers.conf"
+ca_dir := ABOX_HOME / "ca"
+env_file := ABOX_HOME / "egress.env"
+# Identities (clients.yaml), host credentials (abox cred add), PKI and broker keys, log files.
+clients_dir := ABOX_STATE / "clients"
+credentials_dir := ABOX_STATE / "credentials"
+secrets_dir := ABOX_STATE / "secrets" / "egress"
+logs_dir := ABOX_STATE / "logs"
+# Mount sources of the containers must exist; state directories are private (0700). Idempotent.
+_dirs := shell('mkdir -p "$1/policy" "$1/boxes" "$1/git" "$1/ca" && (umask 077 && mkdir -p "$2/clients" "$2/credentials" "$2/secrets/egress" "$2/logs")', ABOX_HOME, ABOX_STATE)
+# Time zone of the container logs: POSIX rule from /etc/localtime, incl. DST (ABOX_TZ overrides, empty = UTC).
+export ABOX_TZ := env("ABOX_TZ", shell('tail -n 1 /etc/localtime 2>/dev/null | LC_ALL=C grep -E "^[A-Za-z<][A-Za-z0-9<>+,./:-]*$" || true'))
+# Container engine: $ENGINE, else the one running the abox containers, else the first reachable or installed one.
+engine := env("ENGINE", shell('r=; for e in podman docker; do ids=$($e ps -q --filter label=com.docker.compose.project=abox 2>/dev/null) || continue; [ -z "$ids" ] || { echo $e; exit; }; r=${r:-$e}; done; [ -z "$r" ] || { echo $r; exit; }; for e in podman docker; do command -v $e >/dev/null 2>&1 && { echo $e; exit; }; done; echo podman'))
+# Compose only for commands common to docker and podman compose (build, pull, up, stop, down, config --services).
+# Settings from $ABOX_HOME/egress.env (abox proxy setup creates it from .env.example).
+# Git brokers: one service git-broker-<name> per line of brokers.conf, generated on every run into a second compose
+# file (egress/git-broker/brokers.sh). An invalid brokers.conf stops here with the file and line number.
+brokers_sh := project_dir / "git-broker" / "brokers.sh"
+brokers_compose := ABOX_STATE / "compose.brokers.yaml"
+_brokers := shell('mkdir -p "$(dirname "$5")" && "$1" compose "$2" "$3" "$4" >"$5.tmp" && mv "$5.tmp" "$5"', brokers_sh, brokers_conf, project_dir, env_file, brokers_compose)
+# Broker names in brokers.conf order (the first one builds the shared image).
+brokers := shell('"$1" list "$2" | cut -f1 | paste -sd" " -', brokers_sh, brokers_conf)
+compose := env("COMPOSE", engine + " compose") + " -f " + quote(project_dir / "compose.yaml") + " -f " + quote(brokers_compose) + if path_exists(env_file) == "true" { " --env-file " + quote(env_file) } else { "" }
+export PODMAN_COMPOSE_WARNING_LOGS := env("PODMAN_COMPOSE_WARNING_LOGS", "false")
+# Containers of this project: `engine ps` with the label filter; one service: append its name to svc_ps.
+project_ps := engine + " ps --filter label=com.docker.compose.project=abox"
+svc_ps := project_ps + " --filter label=com.docker.compose.service="
+image := "docker.io/mitmproxy/mitmproxy:12.3.1"
+# Built from git-broker/Containerfile (FROM alpine), used by all git broker instances.
+broker_image := "localhost/abox-git-broker:latest"
+tail := env("TAIL", "100")
+venv := project_dir + "/.venv"
+
+# Placeholder values of the git policies: POLICY_* lines of egress.env as `-e NAME=value` for policyctl.
+policy_vars := shell('grep -E "^POLICY_[A-Z0-9_]+=" "$1" 2>/dev/null | sed "s/^/-e /" | tr "\n" " "', env_file)
+# Corporate CAs ($ABOX_HOME/ca/*.pem) for apk in the git broker image (build arg CA_BUNDLE, compose.yaml).
+# One file after the other with a newline in between: a PEM file may lack the final newline.
+ca_bundle := 'ABOX_CA_BUNDLE="$(for f in ' + quote(ca_dir) + '/*.pem; do [ -f "$f" ] && { cat "$f"; echo; }; done)"'
+# Runs policyctl inside the mitmproxy image, so no local Python dependencies are needed. Same layout as in the
+# proxy container: tool rules, own rules (site), box policies; only clients/ is writable.
+policyctl_base := engine + " run --rm -i --user 1000:1000 --entrypoint python3 " + policy_vars + " -v " + quote(project_dir / "proxy") + ":/config/proxy:ro -v " + quote(policy_dir) + ":/config/policy:ro -v " + quote(site_dir) + ":/config/site:ro -v " + quote(boxes_dir) + ":/config/boxes:ro -v " + quote(git_dir) + ":/config/git:ro -v " + quote(clients_dir) + ":/config/clients " + image + " /config/proxy/policyctl.py --policy /config/policy/policy.yaml --clients /config/clients/clients.yaml"
+# One git policy per broker instance (brokers.conf); `check` validates all of them.
+policyctl := policyctl_base + shell('"$1" list "$2" | cut -f6 | sort -u | sed "s|^| --git-policy /config/git/|" | tr -d "\n"', brokers_sh, brokers_conf)
+
+[private]
+default: help
+
+# Show recipes
+help:
+    @printf '%s\n' 'Variables: ENGINE, COMPOSE, TAIL, LOGS_HIDE, ABOX_HOME, ABOX_STATE (set in the environment).' 'Detected engine: {{engine}}' 'ABOX_HOME:  {{ABOX_HOME}}' 'ABOX_STATE: {{ABOX_STATE}}' ''
+    @just --list
+
+# Create egress.env and the git policies in ABOX_HOME from the examples (existing files are kept)
+[group("cli")]
+init:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    seed() {  # seed <example> <target> <mode>
+      if [[ -f $2 ]]; then echo "exists:  $2"; else install -m "$3" "$1" "$2" && echo "created: $2 (from $1)"; fi
+    }
+    seed "{{project_dir}}/.env.example" "{{env_file}}" 600
+    seed "{{policy_dir}}/examples/brokers.conf" "{{brokers_conf}}" 644
+    # A policy per broker: the example of the same name, else the generic one (GitLab-style paths).
+    "{{brokers_sh}}" list "{{brokers_conf}}" | cut -f6 | sort -u | while read -r f; do
+      ex="{{policy_dir}}/examples/$f"
+      [[ -f $ex ]] || ex="{{policy_dir}}/examples/git-policy-gitlab.yaml"
+      seed "$ex" "{{git_dir}}/$f" 644
+    done
+
+# Create the CA
+[group("cli")]
+ca:
+    PKI_DIR="{{secrets_dir}}/pki" "{{project_dir}}/scripts/init-ca.sh"
+
+# Renew the intermediate CA
+ca-renew:
+    PKI_DIR="{{secrets_dir}}/pki" "{{project_dir}}/scripts/init-ca.sh" --renew-intermediate
+    @echo "next: just recreate"
+
+# Add a VM identity
+[positional-arguments]
+add-client name *args:
+    @{{policyctl}} add-client "$@"
+
+# Rotate a token
+[positional-arguments]
+rotate-client name:
+    @{{policyctl}} rotate-client "$@"
+
+# Remove a VM identity
+[positional-arguments]
+remove-client name:
+    @{{policyctl}} remove-client "$@"
+
+# Add a git SSH key
+[positional-arguments]
+add-ssh-key name:
+    @[ ! -t 0 ] || { echo "usage: just add-ssh-key <client> < key.pub   (public key on stdin)" >&2; exit 2; }
+    @{{policyctl}} add-ssh-key "$@"
+
+# Remove git SSH keys
+[positional-arguments]
+remove-ssh-keys name:
+    @{{policyctl}} remove-ssh-keys "$@"
+
+# Test the git policy
+[positional-arguments]
+git-eval *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if (($# == 0)) || [[ $1 == -h || $1 == --help ]]; then
+      cat >&2 <<'EOF'
+    usage: just git-eval [--broker <name>] --client <client> [--group <group>] <fetch|push> <repo>
+      --broker         broker from brokers.conf whose policy is used (default: the first one: {{brokers}})
+      --group          groups to assume if the client is unknown (repeatable)
+    Example: just git-eval --client mybox.copilot push team/repo
+    EOF
+      exit 2
+    fi
+    broker=
+    if [[ $1 == --broker ]]; then broker=${2:?--broker needs a name}; shift 2; fi
+    policy=$("{{brokers_sh}}" list "{{brokers_conf}}" | awk -F '\t' -v b="$broker" 'b == "" || $1 == b { print $6; exit }')
+    [[ -n $policy ]] || { echo "no git broker${broker:+ '$broker'} in {{brokers_conf}} (brokers: {{brokers}})" >&2; exit 1; }
+    exec {{policyctl_base}} --git-policy "/config/git/$policy" git-eval "$@"
+
+# Set up git broker keys (all brokers of brokers.conf, or one)
+[group("cli")]
+git-broker-init broker="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rows=$("{{brokers_sh}}" list "{{brokers_conf}}")
+    [[ -n $rows ]] || { echo "no git brokers in {{brokers_conf}} (abox proxy setup creates it from policy/examples/)"; exit 0; }
+    if [[ "{{broker}}" != all ]]; then
+      rows=$(awk -F '\t' '$1 == "{{broker}}"' <<<"$rows")
+      [[ -n $rows ]] || { echo "usage: just git-broker-init [all|<broker>]   (brokers: {{brokers}})" >&2; exit 2; }
+    fi
+    # The host key is shared by all broker instances (the VMs pin one key).
+    base="{{secrets_dir}}/git-broker"
+    install -d -m 700 "$base"
+    [[ -f $base/ssh_host_ed25519_key ]] || ssh-keygen -q -t ed25519 -N '' -C abox-git-broker -f "$base/ssh_host_ed25519_key"
+    chmod 644 "$base"/*.pub
+    chmod 600 "$base/ssh_host_ed25519_key"
+    # Per instance: upstream key and pinned host keys of the upstream.
+    while IFS=$'\t' read -r name user host port _ _; do
+      d="$base-$name"
+      install -d -m 700 "$d"
+      [[ -f $d/upstream_ed25519 ]] || ssh-keygen -q -t ed25519 -N '' -C "abox-git-broker-$name@$(hostname -s)" -f "$d/upstream_ed25519"
+      if [[ ! -s $d/upstream_known_hosts ]]; then
+        ssh-keyscan -p "$port" -t ed25519,ecdsa,rsa "$host" 2>/dev/null >"$d/upstream_known_hosts.new"
+        [[ -s $d/upstream_known_hosts.new ]] || { rm -f "$d/upstream_known_hosts.new"; echo "ssh-keyscan $host:$port failed (broker $name)" >&2; exit 1; }
+        mv "$d/upstream_known_hosts.new" "$d/upstream_known_hosts"
+        echo ">> pinned host keys of $host:$port - verify the fingerprints:"
+        ssh-keygen -l -f "$d/upstream_known_hosts"
+        [[ $host == github.com || $host == ssh.github.com ]] && echo "   (published at https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)"
+      fi
+      chmod 644 "$d"/*.pub "$d/upstream_known_hosts"
+      chmod 600 "$d/upstream_ed25519"
+      echo
+      echo ">> register this key at $host (broker $name) for the account $user@$host the broker acts as:"
+      cat "$d/upstream_ed25519.pub"
+      echo
+    done <<<"$rows"
+
+# Build the git broker image
+[group("cli")]
+git-broker-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    first=$(cut -d' ' -f1 <<<"{{brokers}}")
+    [[ -n $first ]] || { echo "no git brokers in {{brokers_conf}}: nothing to build"; exit 0; }
+    cd "{{project_dir}}" && {{ca_bundle}} {{compose}} build "git-broker-$first"
+
+# Validate policies
+[group("cli")]
+check:
+    @{{policyctl}} check
+
+# Test the HTTP policy
+[positional-arguments]
+eval *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if (($# == 0)) || [[ $1 == -h || $1 == --help ]]; then
+      cat >&2 <<'EOF'
+    usage: just eval --client <client> [--group <group>] <METHOD> <URL> [--json BODY | --body-file FILE] [-H 'Name: value']
+    Example: just eval --client mybox.copilot POST https://api.openai.com/v1/chat/completions --json '{"model":"gpt-4.1"}'
+    EOF
+      exit 2
+    fi
+    exec {{policyctl}} eval "$@"
+
+# Store host credentials (interactive; or: add --box B --clients C, list [--box B])
+[group("cli")]
+[positional-arguments]
+credentials *args:
+    @cd "{{project_dir}}" && python3 proxy/credentialctl.py "$@"
+
+# Remove host credentials
+[group("cli")]
+[positional-arguments]
+credential-remove host *box:
+    @cd "{{project_dir}}" && python3 proxy/credentialctl.py remove "$@"
+
+# Pull images
+pull:
+    cd "{{project_dir}}" && {{compose}} pull
+
+# Fails with a hint if the container engine is not reachable.
+[private]
+_engine:
+    @{{engine}} info >/dev/null 2>&1 || { echo "container engine {{engine}} is not reachable (start Docker, or: podman machine start; other engine: ENGINE=docker|podman)" >&2; exit 1; }
+
+# One-line state of the proxy containers (for abox list)
+[group("cli")]
+[private]
+state:
+    #!/usr/bin/env bash
+    if ! {{engine}} info >/dev/null 2>&1; then echo "egress proxy: container engine {{engine}} not reachable"; exit 0; fi
+    up=$({{project_ps}} -q | wc -l | tr -d ' ')
+    all=$({{compose}} config --services 2>/dev/null | wc -l | tr -d ' ')
+    if (( up == 0 )); then echo "egress proxy: stopped ({{engine}})"
+    elif (( up < all )); then echo "egress proxy: $up of $all containers running ({{engine}}, just status in egress/)"
+    else echo "egress proxy: running ({{engine}}, $(cat "{{env_file}}" 2>/dev/null | sed -n 's/^LISTEN_PORT=//p' | head -1 | sed 's/^$/8888/;s/^/port /'))"
+    fi
+
+# Per service: running or not (MCP lab optional), and whether the proxy answers; exit 1 if not all up
+[group("cli")]
+[private]
+proxy-status:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    cd "{{project_dir}}"
+    if [[ -t 1 && -z ${NO_COLOR:-} ]]; then ok=$'\e[32m' bad=$'\e[31m' dim=$'\e[2m' off=$'\e[0m'; else ok= bad= dim= off=; fi
+    {{engine}} info >/dev/null 2>&1 || { echo "${bad}container engine {{engine}} is not running${off}"; exit 1; }
+    required=$({{compose}} config --services 2>/dev/null)
+    [[ -n $required ]] || { echo "${bad}compose config failed (cd egress && {{compose}} config)${off}"; exit 1; }
+    all=$({{compose}} --profile mcp-lab config --services 2>/dev/null)
+    rc=0
+    for svc in $all; do
+      grep -qx "$svc" <<<"$required" && opt= || opt=" ${dim}(optional, MCP lab)${off}"
+      cid=$({{svc_ps}}"$svc" -a -q 2>/dev/null | head -1)
+      state=$([[ -n $cid ]] && {{engine}} inspect --format '{{{{.State.Status}}' "$cid" 2>/dev/null)
+      status=$([[ -n $cid ]] && {{project_ps}} -a --filter id="$cid" --format '{{{{.Status}}' 2>/dev/null | head -1)
+      if [[ $state == running ]]; then
+        # Ports published on the host only (host:port->container port); internal ones are not reachable.
+        ports=$({{project_ps}} --filter id="$cid" --format '{{{{.Ports}}' 2>/dev/null | head -1 \
+          | tr ',' '\n' | sed 's/^ *//' | grep -- '->' | paste -sd' ' -)
+        printf '  %s%-8s%s %-22s %-14s %s%s\n' "$ok" running "$off" "$svc" "$status" "${ports:--}" "$opt"
+      else
+        printf '  %s%-8s%s %-22s %s%s\n' "$bad" stopped "$off" "$svc" "${status:-no container}" "$opt"
+        [[ -n $opt ]] || rc=1
+      fi
+    done
+    cid=$({{svc_ps}}egress-proxy -q | head -1)
+    address=$([[ -n $cid ]] && {{engine}} port "$cid" 8888/tcp | head -1)
+    if [[ -z $address ]]; then
+      echo "${bad}egress proxy: not reachable${off} (abox proxy setup or cd egress && just start)"; rc=1
+    elif code=$(curl -sS --noproxy '' --proxy "http://$address" --connect-timeout 1 --max-time 2 \
+        -o /dev/null -w '%{http_code}' http://example.invalid/ 2>/dev/null) && [[ $code == 407 ]]; then
+      echo "${ok}egress proxy: answering${off} at $address ({{engine}})"
+    else
+      echo "${bad}egress proxy: not answering${off} at $address (abox logs)"; rc=1
+    fi
+    exit $rc
+
+# Image versions and newest releases
+[group("cli")]
+versions:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    cd "{{project_dir}}"
+    {{engine}} info >/dev/null 2>&1 || { echo "container engine {{engine}} is not running" >&2; exit 1; }
+    echo "engine:  $({{engine}} --version)"
+    echo "compose: $({{compose}} version 2>/dev/null | head -1)"
+    # Newest x.y.z (or x.y) tag of a Docker Hub repository; empty if unreachable.
+    hub_latest() {
+      command -v jq >/dev/null || return 0
+      curl -fsS --max-time 8 "https://hub.docker.com/v2/repositories/$1/tags?page_size=100&ordering=last_updated" 2>/dev/null \
+        | jq -r '.results[].name' | grep -E "$2" | sort -V | tail -1
+    }
+    image_id() { {{engine}} image inspect --format '{{{{.Id}}' "$1" 2>/dev/null | sed 's/^sha256://'; }
+    image_created() { {{engine}} image inspect --format '{{{{.Created}}' "$1" 2>/dev/null | cut -c1-19; }
+    # Containers of the service still running an older image than the local tag?
+    containers() {
+      local svc=$1 want=$2 cid have state
+      for cid in $({{svc_ps}}"$svc" -a -q 2>/dev/null); do
+        have=$({{engine}} inspect --format '{{{{.Image}}' "$cid" 2>/dev/null | sed 's/^sha256:\(.*\)/\1/')
+        state=$({{engine}} inspect --format '{{{{.State.Status}}' "$cid" 2>/dev/null)
+        if [[ -n $want && $have == "$want"* ]]; then
+          echo "    $svc: $state, current image"
+        else
+          echo "    $svc: $state, OLDER IMAGE (just recreate in egress/ or abox proxy update)"
+        fi
+      done
+    }
+
+    echo
+    tag="{{image}}"
+    tag=${tag##*:}
+    id=$(image_id "{{image}}")
+    echo "mitmproxy {{image}}"
+    if [[ -n $id ]]; then echo "  local: ${id:0:12}, created $(image_created "{{image}}")"; else echo "  local: not pulled"; fi
+    containers egress-proxy "$id"
+    latest=$(hub_latest mitmproxy/mitmproxy '^[0-9]+\.[0-9]+\.[0-9]+$')
+    if [[ -z $latest ]]; then
+      echo "  newest release: unknown (Docker Hub not reachable)"
+    elif [[ $latest == "$tag" ]]; then
+      echo "  newest release: $latest (pinned version is current)"
+    else
+      echo "  newest release: $latest - pinned $tag (abox proxy update --latest)"
+    fi
+
+    echo
+    echo "git broker {{broker_image}}"
+    id=$(image_id "{{broker_image}}")
+    if [[ -n $id ]]; then
+      echo "  local: ${id:0:12}, built $(image_created "{{broker_image}}")"
+      {{engine}} run --rm --entrypoint sh "{{broker_image}}" -c \
+        '. /etc/os-release; echo "  alpine $VERSION_ID, $(ssh -V 2>&1), python $(python3 -c "import platform; print(platform.python_version())")"' 2>/dev/null
+    else
+      echo "  local: not built (just git-broker-build in egress/)"
+    fi
+    for b in {{brokers}}; do containers "git-broker-$b" "$id"; done
+    from=$(sed -nE 's|^FROM .*alpine:([0-9.]+).*|\1|p' git-broker/Containerfile)
+    latest=$(hub_latest library/alpine '^[0-9]+\.[0-9]+$')
+    if [[ -n $latest && $latest != "$from" ]]; then
+      echo "  base alpine:$from, newest alpine:$latest (abox proxy update --latest)"
+    elif [[ -n $latest ]]; then
+      echo "  base alpine:$from (current)"
+    fi
+    exit 0
+
+# Rebuild proxy and brokers on newest images (--latest: bump pins)
+[group("cli")]
+update *flags: _engine
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    case "{{flags}}" in
+      "") ;;
+      --latest)
+        command -v jq >/dev/null || { echo "--latest needs jq" >&2; exit 1; }
+        hub() { curl -fsS --max-time 15 "https://hub.docker.com/v2/repositories/$1/tags?page_size=100&ordering=last_updated" \
+          | jq -r '.results[].name' | grep -E "$2" | sort -V | tail -1; }
+        cur="{{image}}"; cur=${cur##*:}
+        new=$(hub mitmproxy/mitmproxy '^[0-9]+\.[0-9]+\.[0-9]+$') || { echo "Docker Hub not reachable" >&2; exit 1; }
+        if [[ -n $new && $new != "$cur" ]]; then
+          sed -i.bak "s|mitmproxy/mitmproxy:$cur|mitmproxy/mitmproxy:$new|g" Justfile compose.yaml && rm -f Justfile.bak compose.yaml.bak
+          echo "mitmproxy: $cur -> $new (egress/Justfile, egress/compose.yaml)"
+        else
+          echo "mitmproxy: $cur is the newest release"
+        fi
+        from=$(sed -nE 's|^FROM .*alpine:([0-9.]+).*|\1|p' git-broker/Containerfile)
+        new=$(hub library/alpine '^[0-9]+\.[0-9]+$') || { echo "Docker Hub not reachable" >&2; exit 1; }
+        if [[ -n $new && $new != "$from" ]]; then
+          sed -i.bak "s|alpine:$from|alpine:$new|" git-broker/Containerfile && rm -f git-broker/Containerfile.bak
+          echo "alpine: $from -> $new (egress/git-broker/Containerfile)"
+        else
+          echo "alpine: $from is the newest release"
+        fi
+        # Fresh evaluation: the image variable of this Justfile may have changed.
+        exec just --justfile "{{source_file()}}" update
+        ;;
+      *) echo "usage: just update [--latest]   (--latest: move pinned mitmproxy/alpine versions to the newest release)" >&2; exit 2 ;;
+    esac
+    running=$({{project_ps}} -q)
+    {{engine}} pull "{{image}}"
+    # --pull: newest alpine:<pinned> base, --no-cache: newest apk packages (openssh, python).
+    first=$(cut -d' ' -f1 <<<"{{brokers}}")
+    [[ -z $first ]] || {{ca_bundle}} {{compose}} build --pull --no-cache "git-broker-$first"
+    just --justfile "{{source_file()}}" check
+    if [[ -n $running ]]; then
+      just --justfile "{{source_file()}}" _broker-sync
+      mkdir -p "{{logs_dir}}" && {{compose}} up -d --force-recreate
+    else
+      echo "proxy is not running; the new images are used at the next start"
+    fi
+    echo
+    just --justfile "{{source_file()}}" versions
+
+# Start the proxy
+start: _engine check _broker-sync
+    mkdir -p "{{logs_dir}}" && cd "{{project_dir}}" && {{compose}} up -d
+
+# Before starting: keys of every broker in brokers.conf exist. Containers of brokers no longer listed (they would keep
+# their port) or with a changed line (compose does not recreate them reliably) are removed; `up` creates them anew.
+[private]
+_broker-sync: _engine
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for b in {{brokers}}; do
+      [[ -f "{{secrets_dir}}/git-broker-$b/upstream_ed25519" ]] \
+        || { echo "git broker '$b' has no keys: just git-broker-init $b (or abox proxy setup)" >&2; exit 1; }
+    done
+    want=$("{{brokers_sh}}" list "{{brokers_conf}}" | tr '\t' ' ')
+    containers=$({{project_ps}} -a --format '{{{{.ID}} {{{{.Label "com.docker.compose.service"}} {{{{.Label "abox.broker.config"}}')
+    ids=()
+    while read -r id svc config; do
+      [[ $svc == git-broker-* ]] || continue
+      line=$(awk -v n="${svc#git-broker-}" '$1 == n' <<<"$want")
+      if [[ -z $line ]]; then echo "removing $svc (not in {{brokers_conf}})"
+      elif [[ $config != "$line" ]]; then echo "recreating $svc (changed in {{brokers_conf}})"
+      else continue
+      fi
+      ids+=("$id")
+    done <<<"$containers"
+    # Podman refuses to remove a container while a dependent one (depends_on) exists: retry until none is left.
+    while ((${#ids[@]})); do
+      left=()
+      for id in "${ids[@]}"; do {{engine}} rm -f "$id" >/dev/null 2>&1 || left+=("$id"); done
+      if ((${#left[@]} == ${#ids[@]})); then
+        {{engine}} rm -f "${ids[@]}" >/dev/null   # no progress: show the engine's error
+        exit 1
+      fi
+      ids=(${left[@]+"${left[@]}"})
+    done
+
+# Start the proxy and git brokers if needed
+[group("cli")]
+ensure-running: _engine _broker-sync
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    missing=
+    for svc in $({{compose}} config --services); do
+      [[ -n $({{svc_ps}}"$svc" -q) ]] || missing="$missing $svc"
+    done
+    if [[ -n $missing ]]; then
+      echo "Starting egress proxy and git brokers..."
+      just --justfile "{{source_file()}}" start
+    fi
+    cid=$({{svc_ps}}egress-proxy -q | head -1)
+    address=$({{engine}} port "$cid" 8888/tcp | head -1)
+    [[ -n $address ]] || { echo "egress proxy has no published port" >&2; exit 1; }
+    for ((attempt = 0; attempt < 15; attempt++)); do
+      if code=$(curl -sS --noproxy '' --proxy "http://$address" --connect-timeout 1 --max-time 2 \
+        -o /dev/null -w '%{http_code}' http://example.invalid/ 2>/dev/null) && [[ $code == 407 ]]; then
+        exit 0
+      fi
+      sleep 1
+    done
+    echo "egress proxy is not responding at $address" >&2
+    exit 1
+
+alias up := start
+
+# Stop the proxy (incl. MCP lab)
+[group("cli")]
+stop:
+    cd "{{project_dir}}" && {{compose}} --profile mcp-lab stop
+
+# Remove containers (incl. MCP lab)
+down:
+    cd "{{project_dir}}" && {{compose}} --profile mcp-lab down
+
+# Recreate containers
+recreate: _broker-sync
+    mkdir -p "{{logs_dir}}" && cd "{{project_dir}}" && {{compose}} up -d --force-recreate
+
+# Recreate the proxy only
+recreate-proxy:
+    mkdir -p "{{logs_dir}}" && cd "{{project_dir}}" && {{compose}} up -d --force-recreate --no-deps egress-proxy
+
+# ---------------------------------------------------------------- MCP lab (README.md, MCP-Lab)
+
+# Create the MCP lab identity and its token file
+lab-init:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="{{secrets_dir}}/mcp-lab" file="{{secrets_dir}}/mcp-lab/inspector.token"
+    if [[ -s $file ]]; then echo "MCP lab identity: mcp-lab.inspector (token in $dir/)"; exit 0; fi
+    install -d -m 700 "$dir"
+    # A client without token file (e.g. deleted secrets) gets a new token.
+    if grep -qE '^ +mcp-lab\.inspector:' "{{clients_dir}}/clients.yaml" 2>/dev/null; then
+      op=(rotate-client mcp-lab.inspector)
+    else
+      op=(add-client mcp-lab.inspector --group abox-mcp-lab --description "MCP lab: MCP Inspector container (egress/compose.yaml)")
+    fi
+    out=$({{policyctl}} "${op[@]}")
+    token=$(sed -n 's/^token: *//p' <<<"$out")
+    [[ -n $token ]] || { echo "$out" >&2; exit 1; }
+    (umask 077 && printf '%s\n' "$token" >"$file.tmp")
+    mv "$file.tmp" "$file"
+    echo "MCP lab identity mcp-lab.inspector created (group abox-mcp-lab, token in $dir/)"
+
+# Start the MCP lab (MCP Inspector on http://localhost:6274)
+lab: _engine check lab-init
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    just --justfile "{{source_file()}}" ensure-running
+    # A proxy container created before the MCP lab existed is not on the network mcp-lab yet.
+    cid=$({{svc_ps}}egress-proxy -q | head -1)
+    if ! {{engine}} inspect --format '{{{{json .NetworkSettings.Networks}}' "$cid" | grep -q '_mcp-lab"'; then
+      echo "egress proxy is not on the network mcp-lab yet: recreating it"
+      just --justfile "{{source_file()}}" recreate-proxy
+    fi
+    {{compose}} --profile mcp-lab up -d --force-recreate mcp-inspector mcp-inspector-ui
+    port=$(sed -n 's/^MCP_LAB_PORT=//p' "{{env_file}}" 2>/dev/null | tail -1)
+    port=${port:-6274}
+    for ((i = 0; i < 30; i++)); do
+      if curl -fsS --noproxy '*' --max-time 2 "http://localhost:$port/healthz" >/dev/null 2>&1; then
+        echo
+        echo "MCP Inspector: http://localhost:$port"
+        echo "  Transport Streamable HTTP, server URL e.g. https://wiki.example.com/mcp, no auth (the proxy injects it)."
+        echo "  Audit log: just lab-logs   Stop: just lab-stop   Server tokens: just lab-cred"
+        exit 0
+      fi
+      sleep 1
+    done
+    echo "MCP Inspector is not responding on localhost:$port; container logs:" >&2
+    {{engine}} logs --tail 30 $({{svc_ps}}mcp-inspector -q | head -1) >&2 || true
+    exit 1
+
+# Stop the MCP lab
+lab-stop:
+    cd "{{project_dir}}" && {{compose}} --profile mcp-lab stop mcp-inspector-ui mcp-inspector
+
+# MCP server tokens of the lab (add | list | rm <host>)
+[positional-arguments]
+lab-cred *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{project_dir}}"
+    case ${1:-add} in
+      add)  exec python3 proxy/credentialctl.py add --box mcp-lab --clients mcp-lab.inspector ;;
+      list) exec python3 proxy/credentialctl.py list --box mcp-lab ;;
+      rm)   exec python3 proxy/credentialctl.py remove "${2:?usage: just lab-cred rm <host>}" --box mcp-lab ;;
+      *)    echo "usage: just lab-cred [add | list | rm <host>]" >&2; exit 2 ;;
+    esac
+
+# Audit log of the MCP lab (mcp=<method>[:<tool>])
+lab-logs *flags:
+    LOGS_ONLY='clt=mcp-lab\.' just --justfile "{{source_file()}}" logs {{flags}}
+
+# Container status
+[group("cli")]
+status *flags: _engine
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{flags}}" in
+      "")   fmt='table {{{{.Names}}\t{{{{.Status}}' ;;
+      "-v") fmt='table {{{{.Names}}\t{{{{.Image}}\t{{{{.RunningFor}}\t{{{{.Status}}\t{{{{.Ports}}' ;;
+      *)    echo "usage: just status [-v]   (-v: also image, age, ports)" >&2; exit 2 ;;
+    esac
+    {{project_ps}} -a --format "$fmt"
+
+alias ps := status
+
+# Follow logs
+[group("cli")]
+logs *flags: _engine
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{flags}}" in
+      # Default: mitmproxy's per-connection noise (the audit lines carry the same information).
+      "")   hide="${LOGS_HIDE-\] (client|server) (connect|disconnect)( |$)|\] Streaming response from }" ;;
+      "-a") hide= ;;
+      *)    echo "usage: just logs [-a]   (default hides LOGS_HIDE lines, -a shows all; TAIL=n)" >&2; exit 2 ;;
+    esac
+    names=$({{project_ps}} -a --format '{{{{.Names}}' | sort)
+    [[ -n $names ]] || { echo "no containers (just start)" >&2; exit 1; }
+    # One follower per container, prefixed with its colored name; children of perl (shell jobs ignore Ctrl-C).
+    # LOGS_ONLY (regex): show only matching lines, e.g. one box (abox logs --box <box>).
+    HIDE=$hide ONLY=${LOGS_ONLY:-} exec perl -MIO::Select -e '
+      $| = 1; my ($engine, $tail, @names) = @ARGV; my ($hide, $only) = @ENV{qw(HIDE ONLY)}; my $sel = IO::Select->new; my (%src, $n);
+      for my $name (@names) {
+        my $pid = open(my $fh, "-|") // die "fork: $!";
+        if (!$pid) { open(STDERR, ">&", \*STDOUT); exec $engine, "logs", "-f", "--tail", $tail, $name or exit 1; }
+        $src{$fh} = { buf => "", prefix => sprintf("\e[%dm%-27s|\e[0m ", 36 - $n++ % 5, $name) };
+        $sel->add($fh);
+      }
+      while ($sel->count) {
+        for my $fh ($sel->can_read) {
+          my $s = $src{$fh};
+          if (!sysread($fh, $s->{buf}, 65536, length $s->{buf})) { $sel->remove($fh); next; }
+          while ($s->{buf} =~ s/^(.*\n)//) {
+            my $l = $1;
+            next if length $hide && $l =~ /$hide/;
+            next if length $only && $l !~ /$only/;
+            $l =~ s/(?<=dec=)allow/\e[32mallow\e[0m/; $l =~ s/(?<=dec=)deny/\e[31mdeny\e[0m/;
+            $l =~ s/(?<=dec=)unauth/\e[33munauth\e[0m/;
+            print $s->{prefix}, $l;
+          }
+        }
+      }' "{{engine}}" "{{tail}}" $names
+
+# Request through the proxy
+[positional-arguments]
+curl client token url *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    client="$1" token="$2" url="$3"; shift 3
+    curl -sS --proxy "http://127.0.0.1:${LISTEN_PORT:-8888}" --proxy-user "$client:$token" \
+      --cacert "{{secrets_dir}}/pki/abox-egress-root-ca.crt" "$@" "$url"
+
+# Create the test venv
+venv:
+    [ -x "{{venv}}/bin/pytest" ] || (python3 -m venv "{{venv}}" && "{{venv}}/bin/pip" install -q -r "{{project_dir}}/requirements-dev.txt")
+
+# Run tests
+test *args: venv
+    cd "{{project_dir}}" && "{{venv}}/bin/pytest" -q {{args}}

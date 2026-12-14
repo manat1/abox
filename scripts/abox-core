@@ -1,0 +1,527 @@
+#!/usr/bin/env bash
+#
+# abox-core - backend of the abox CLI (scripts/abox, Python): runs one command with positional arguments.
+#
+# Not for direct use: scripts/abox parses the user syntax (abox <command> --box <box> …, interactive CLI),
+# checks the arguments and calls this script as: abox-core <command> <box> [<arguments>] [-- <passed through>].
+# The recipes this script calls are in the group "cli" of egress/Justfile and box/Justfile
+# (tests/test_cli_contract.py checks that they exist).
+#
+# Locations (same defaults: box/abox_paths.py, the Justfiles):
+#   repository   this script's checkout (ABOX_DIR overrides)
+#   ABOX_HOME    own configuration, default ~/.config/abox: boxes/, policy/, git/, skills/, instructions/, mcp/,
+#                ca/, egress.env
+#   ABOX_STATE   secrets and runtime data, default ~/.local/state/abox: secrets/, clients/, credentials/, logs/
+#
+# The container engine of the proxy must be running.
+set -euo pipefail
+
+# The repository: the directory above scripts/, following symlinks (~/.local/bin/abox -> scripts/abox).
+self_dir() {
+  local f=${BASH_SOURCE[0]} target
+  while [[ -L $f ]]; do
+    target=$(readlink "$f")
+    [[ $target == /* ]] || target="$(dirname "$f")/$target"
+    f=$target
+  done
+  cd "$(dirname "$f")/.." && pwd -P
+}
+abox_dir=${ABOX_DIR:-$(self_dir)}
+[[ -f "$abox_dir/box/Justfile" && -f "$abox_dir/egress/Justfile" ]] \
+  || { echo "abox: no abox repository at $abox_dir (set ABOX_DIR)" >&2; exit 1; }
+export ABOX_HOME=${ABOX_HOME:-"$HOME/.config/abox"}
+export ABOX_STATE=${ABOX_STATE:-"$HOME/.local/state/abox"}
+boxes_dir="$ABOX_HOME/boxes"
+box_secrets="$ABOX_STATE/secrets/boxes"
+egress_just="$abox_dir/egress/Justfile"
+box_just="$abox_dir/box/Justfile"
+# Identities a credential can be granted to (besides the box agent).
+cred_identities="shell vscode"
+
+# Wrong arguments (scripts/abox checks them first, so this is a safety net).
+bad() {
+  echo "abox $command: $*" >&2
+  exit 2
+}
+die() { echo "abox: $*" >&2; exit 1; }
+
+boxes() {
+  local f
+  for f in "$boxes_dir"/*/box.env; do [[ -f $f ]] && basename "$(dirname "$f")"; done
+  return 0
+}
+box_env() {
+  [[ -n ${1:-} ]] || bad "box missing (boxes: $(boxes | paste -sd' ' -))"
+  [[ -f "$boxes_dir/$1/box.env" ]] || bad "unknown box '$1' (boxes: $(boxes | paste -sd' ' -))"
+  printf '%s\n' "$boxes_dir/$1/box.env"
+}
+box_var() { (. "$(box_env "$1")" && printf '%s' "${!2:?$2 missing in $boxes_dir/$1/box.env}"); }  # box_var <box> <NAME>
+# Lima state of the box VM: Running, Stopped, ... or empty if it does not exist.
+vm_status() { limactl list "$1" --format '{{.Status}}' 2>/dev/null || true; }
+running_boxes() {
+  local name status
+  limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | while read -r name status; do
+    [[ $status == Running && -f "$boxes_dir/$name/box.env" ]] && echo "$name"
+  done
+  return 0
+}
+je() { just --justfile "$egress_just" "$@"; }
+jb() { just --justfile "$box_just" "$@"; }
+section() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+# Starts the proxy and the box if needed.
+ensure_box() {
+  je ensure-running
+  if [[ $(vm_status "$1") != Running ]]; then
+    echo "Starting box $1..."
+    BOX=$1 jb up
+  fi
+}
+project_dir() {  # project_dir <box> <project>: checks it exists in the workspace, prints it as /workspace path
+  local ws
+  ws=$(box_var "$1" WORKSPACE)
+  [[ $2 == /* || -d "$ws/$2" ]] || bad "no project directory '$2' in $ws"
+  case $2 in
+    . | "") echo /workspace ;;
+    /*) echo "$2" ;;
+    *) echo "/workspace/$2" ;;
+  esac
+}
+
+# ------------------------------------------------------------------------------------------- work in a box
+
+cmd_run() {
+  local box=${1:-} project=. agent=()
+  box_env "$box" >/dev/null
+  shift
+  if (($#)) && [[ $1 != -- ]]; then project=$1; shift; fi
+  if (($#)) && [[ $1 != -- ]]; then agent=("$1"); shift; fi
+  if (($#)) && [[ $1 != -- ]]; then bad "unexpected argument '$1' (arguments for the program go after --)"; fi
+  project_dir "$box" "$project" >/dev/null
+  ensure_box "$box"
+  BOX=$box exec just --justfile "$box_just" run --workdir "$project" ${agent[@]+"${agent[@]}"} "$@"
+}
+
+cmd_shell() {
+  local box=${1:-} project=.
+  box_env "$box" >/dev/null
+  shift
+  if (($#)) && [[ $1 != -- ]]; then project=$1; shift; fi
+  cmd_run "$box" "$project" shell "$@"
+}
+
+# SSH access as agent (host abox-<box>, $ABOX_STATE/secrets/boxes/<box>/ssh_config); sets it up if the login fails.
+ensure_ssh() {
+  local config="$box_secrets/$1/ssh_config"
+  # Log in instead of only checking for the file: a recreated VM no longer knows the login key.
+  if [[ ! -f $config ]] || ! ssh -F "$config" -o BatchMode=yes -o ConnectTimeout=5 "abox-$1" true </dev/null 2>/dev/null; then
+    jb vscode-setup "$1"
+  fi
+}
+
+cmd_code() {
+  local box=${1:-} project host
+  box_env "$box" >/dev/null
+  (($# <= 2)) || bad "too many arguments"
+  command -v code >/dev/null || die "'code' not found (VS Code: Shell Command: Install 'code' command in PATH)"
+  project=$(project_dir "$box" "${2:-.}")
+  ensure_box "$box"
+  host="abox-$box"
+  ensure_ssh "$box"
+  # The resolved user tells whether ~/.ssh/config really uses the entry (an Include below a Host line does not).
+  if [[ $(ssh -G "$host" 2>/dev/null </dev/null | awk '$1 == "user" {print $2}') != agent ]]; then
+    BOX=$box jb vscode-ssh-config
+    [[ $(ssh -G "$host" 2>/dev/null </dev/null | awk '$1 == "user" {print $2}') == agent ]] \
+      || die "ssh host $host does not log in as agent: move 'Include $box_secrets/$box/ssh_config' to the top of ~/.ssh/config"
+  fi
+  exec code --remote "ssh-remote+$host" "$project"
+}
+
+cmd_tunnel() {
+  local box=${1:-} spec hostport boxport ports=() forwards=() seen=" " ssh_port
+  box_env "$box" >/dev/null
+  shift
+  if ((!$#)); then
+    read -ra ports <<<"$(. "$(box_env "$box")" && printf '%s' "${TUNNEL_PORTS:-}")"
+    set -- ${ports[@]+"${ports[@]}"}
+  fi
+  (($#)) || bad "no ports: give them as arguments or set TUNNEL_PORTS in $boxes_dir/$box/box.env"
+  ssh_port=$(box_var "$box" SSH_PORT)
+  for spec in "$@"; do
+    [[ $spec =~ ^([1-9][0-9]{0,4}:)?[1-9][0-9]{0,4}$ ]] || bad "invalid port '$spec' (<port> or <host port>:<box port>)"
+    boxport=${spec#*:} hostport=${spec%%:*}
+    ((hostport >= 1 && hostport <= 65535 && boxport >= 1 && boxport <= 65535)) || bad "port out of range in '$spec'"
+    ((hostport != ssh_port)) || bad "host port $hostport is the SSH port of the box"
+    [[ $seen != *" $hostport "* ]] || bad "host port $hostport given twice"
+    seen+="$hostport "
+    # Target "localhost": sshd in the box resolves it and tries 127.0.0.1 and ::1 (Node/Vite may bind ::1 only).
+    forwards+=(-L "127.0.0.1:$hostport:localhost:$boxport")
+  done
+  ensure_box "$box"
+  ensure_ssh "$box"
+  for spec in "$@"; do
+    printf 'localhost:%s -> box %s localhost:%s\n' "${spec%%:*}" "$box" "${spec#*:}"
+  done
+  echo "tunnel open; Ctrl-C closes it"
+  # ExitOnForwardFailure: a host port that is taken ends the tunnel instead of silently missing.
+  exec ssh -F "$box_secrets/$box/ssh_config" -N -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "${forwards[@]}" "abox-$box"
+}
+
+cmd_stop() {
+  local box=${1:-} others
+  box_env "$box" >/dev/null
+  (($# == 1)) || bad "too many arguments"
+  if [[ $(vm_status "$box") != Running ]]; then
+    echo "box $box is not running"
+    return 0
+  fi
+  BOX=$box jb stop
+  others=$(running_boxes)
+  if [[ -n $others ]]; then
+    echo "egress proxy keeps running (boxes running: $(paste -sd' ' - <<<"$others"))"
+  else
+    echo "Last box stopped: stopping egress proxy and git brokers..."
+    je stop
+  fi
+}
+
+cmd_list() {
+  (($# == 0)) || bad "unexpected argument"
+  jb list
+  echo
+  je state
+}
+
+cmd_logs() {
+  local only=
+  if (($#)) && [[ $1 != -* ]]; then
+    box_env "$1" >/dev/null
+    # Audit lines of the proxy (clt=<box>.x) and the git brokers ("client": "<box>.x").
+    only="clt=$1\\.|\"client\": ?\"$1\\."
+    shift
+  fi
+  case "${1:-}:$#" in :0 | -a:1) ;; *) bad "unexpected argument '$1'" ;; esac
+  LOGS_ONLY=$only exec just --justfile "$egress_just" logs "$@"
+}
+
+cmd_denied() {
+  local box=${1:-} days=${2:-7}
+  box_env "$box" >/dev/null
+  (($# <= 2)) || bad "too many arguments"
+  [[ $days =~ ^[0-9]+$ ]] || bad "<days> must be a number"
+  python3 - "$ABOX_STATE/logs" "$box" "$days" <<'PY'
+import datetime, json, re, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+logs, box, days = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+since = (datetime.date.today() - datetime.timedelta(days=days - 1)).isoformat()
+proxy = re.compile(r"^(\S+) .*?dec=deny\s+clt=(\S+)\s+(\S+)\s+(\S+)")
+seen = {}
+for f in sorted(logs.glob("*-????-??-??.log")):
+    if f.stem[-10:] < since:
+        continue
+    for line in f.read_text(errors="replace").splitlines():
+        if "dec=deny" in line:
+            m = proxy.match(line)
+            if not m or not m.group(2).startswith(box + "."):
+                continue
+            ts, client, method, target = m.groups()
+            what = target if method == "CONNECT" else (urlsplit(target).hostname or target)
+        elif '"decision": "deny"' in line or '"decision":"deny"' in line:
+            ts, _, doc = line.partition(" ")
+            try:
+                e = json.loads(doc)
+            except ValueError:
+                continue
+            client = str(e.get("client", ""))
+            if not client.startswith(box + "."):
+                continue
+            what = f"git {e.get('operation', '?')} {e.get('upstream', '')}:{e.get('repo', '?')}"
+        else:
+            continue
+        if what.startswith("abox-auth-check.invalid"):
+            continue  # deliberate probe of `agentctl check`
+        key = (client, what)
+        n, _ = seen.get(key, (0, ""))
+        seen[key] = (n + 1, ts[:19])
+if not seen:
+    print(f"no denied requests of box {box} in the last {days} days")
+    sys.exit(0)
+print(f"{'LAST':<20} {'COUNT':>5}  {'IDENTITY':<20} HOST / REQUEST")
+for (client, what), (n, ts) in sorted(seen.items(), key=lambda kv: kv[1][1], reverse=True):
+    print(f"{ts:<20} {n:>5}  {client:<20} {what}")
+print(f"\nallow a host: abox policy --box {box}")
+PY
+}
+
+cmd_policy() {
+  local box=${1:-} file editor=() out
+  box_env "$box" >/dev/null
+  (($# == 1)) || bad "too many arguments"
+  file="$boxes_dir/$box/policy.yaml"
+  [[ -f $file ]] || jb _box-policy "$box" >/dev/null
+  if [[ -n ${VISUAL:-${EDITOR:-}} ]]; then
+    read -ra editor <<<"${VISUAL:-$EDITOR}"
+  elif command -v code >/dev/null; then
+    editor=(code --wait)
+  else
+    editor=(vi)
+  fi
+  "${editor[@]}" "$file"
+  if out=$(je check 2>&1); then
+    grep -E "$box/policy.yaml|WARN" <<<"$out" || true
+    echo "policy ok; the proxy picks up the change within seconds"
+  else
+    printf '%s\n' "$out" >&2
+    die "policy invalid: the proxy keeps the previous policy until it is fixed (abox policy --box $box)"
+  fi
+}
+
+cmd_cred_add() {
+  local box=${1:-} agent id clients=()
+  box_env "$box" >/dev/null
+  shift
+  agent=$(box_var "$box" AGENT)
+  set -- "$agent" "$@"
+  for id in "$@"; do
+    [[ " $agent $cred_identities " == *" $id "* ]] || bad "unknown identity '$id' (allowed: $agent $cred_identities)"
+    [[ " ${clients[*]-} " == *" $box.$id "* ]] || clients+=("$box.$id")
+  done
+  [[ -t 0 ]] || die "cred add needs an interactive terminal"
+  je credentials add --box "$box" --clients "$(IFS=,; echo "${clients[*]}")"
+}
+
+cmd_cred_list() {
+  local box=${1:-}
+  box_env "$box" >/dev/null
+  (($# == 1)) || bad "too many arguments"
+  je credentials list --box "$box"
+}
+
+cmd_cred_rm() {
+  local box=${1:-}
+  box_env "$box" >/dev/null
+  (($# == 2)) || bad "<host> missing"
+  je credential-remove "$2" --box "$box"
+}
+
+# ------------------------------------------------------------------------------------------- manage boxes
+
+cmd_new() {
+  (($# >= 2 && $# <= 3)) || bad "<box> and <agent> required"
+  [[ ! -f "$boxes_dir/$1/box.env" ]] || die "box '$1' already exists"
+  jb new "$@"
+}
+
+cmd_up() {
+  local box=${1:-}
+  box_env "$box" >/dev/null
+  (($# == 1)) || bad "too many arguments"
+  je ensure-running
+  BOX=$box jb up
+}
+
+cmd_destroy() {  # cmd_destroy <box> [--yes]
+  local box=${1:-}
+  box_env "$box" >/dev/null
+  shift
+  case "${1:-}:$#" in
+    :0) ;;
+    --yes:1) export JUST_YES=true ;;  # skips the [confirm] of the recipe
+    *) bad "unexpected argument '$1'" ;;
+  esac
+  jb destroy "$box"
+}
+
+cmd_check() {
+  local box=${1:-} failed=() status
+  box_env "$box" >/dev/null
+  (($# == 1)) || bad "too many arguments"
+  export BOX=$box
+  run() { local name=$1; shift; "$@" || failed+=("$name"); }
+
+  section "host"
+  echo "abox:    $(git -C "$abox_dir" log -1 --format='%h %cs %s' 2>/dev/null || echo '?') ($abox_dir)"
+  echo "config:  $ABOX_HOME"
+  echo "state:   $ABOX_STATE"
+  echo "lima:    $(limactl --version)"
+  echo "just:    $(just --version)"
+  section "box definition"
+  run box.env jb validate
+  section "policies"
+  run policies je check
+  section "egress proxy"
+  run proxy-status je status
+  run proxy-versions je versions
+  section "VM"
+  run vm-versions jb versions
+  status=$(vm_status "$box")
+  if [[ $status == Running ]]; then
+    section "VM status"
+    run vm-status jb status
+    section "credentials (proxy, git)"
+    run credentials jb check
+    section "skills"
+    run skills jb skills-diff
+    section "instructions"
+    run instructions jb instructions-diff
+    section "MCP servers"
+    run mcp jb mcp-diff
+    section "self-test"
+    run self-test jb verify
+  else
+    echo "VM is ${status:-not created}: status, credential checks, skills, instructions, MCP and self-test skipped (abox up --box $box)"
+  fi
+  if [[ -n $(. "$(box_env "$box")" && printf '%s' "${MCP_SERVERS:-}") ]]; then
+    section "MCP servers: proxy rules and tokens"
+    run mcp-proxy jb mcp-check
+  fi
+  section "project skills (workspace, not managed by abox)"
+  jb project-skills || true
+  section "project instructions (workspace, not managed by abox)"
+  jb project-instructions || true
+
+  echo
+  if ((${#failed[@]})); then
+    printf '\033[31mFAILED:\033[0m %s\n' "${failed[*]}"
+    exit 1
+  fi
+  printf '\033[32mall checks passed\033[0m\n'
+}
+
+cmd_skills() {
+  local box=${1:-}
+  if [[ -z $box ]]; then
+    python3 "$abox_dir/box/skills.py" list
+    return
+  fi
+  box_env "$box" >/dev/null
+  (($# == 1)) || bad "too many arguments"
+  BOX=$box jb skills
+}
+
+cmd_instructions() {
+  local box=${1:-}
+  if [[ -z $box ]]; then
+    python3 "$abox_dir/box/instructions.py" list
+    return
+  fi
+  box_env "$box" >/dev/null
+  shift
+  case "${1:-}:$#" in
+    :0 | --show:1) ;;
+    *) bad "unexpected argument '$1'" ;;
+  esac
+  BOX=$box jb instructions "$@"
+}
+
+cmd_mcp() {
+  local box=${1:-}
+  if [[ -z $box ]]; then
+    python3 "$abox_dir/box/mcp.py" list
+    return
+  fi
+  box_env "$box" >/dev/null
+  shift
+  case "${1:-}:$#" in
+    :0 | --show:1) ;;
+    *) bad "unexpected argument '$1'" ;;
+  esac
+  BOX=$box jb mcp "$@"
+}
+
+cmd_root() {
+  local box=${1:-} project=.
+  box_env "$box" >/dev/null
+  shift
+  if (($#)) && [[ $1 != -- ]]; then project=$1; shift; fi
+  [[ ${1:-} != -- ]] || shift
+  project=$(project_dir "$box" "$project")
+  [[ $(vm_status "$box") == Running ]] || ensure_box "$box"
+  if (($#)); then
+    exec limactl shell --workdir "$project" "$box" sudo -- "$@"
+  fi
+  printf '\033[1;31mroot in box %s\033[0m - firewall and credentials are writable; do not run scripts from /workspace unchecked\n' "$box" >&2
+  exec limactl shell --workdir "$project" "$box" sudo -s
+}
+
+cmd_update() {
+  local box=${1:-}
+  box_env "$box" >/dev/null
+  shift
+  case "${1:-}:$#" in
+    :0 | --recreate:1) ;;
+    *) bad "unexpected argument '$1'" ;;
+  esac
+  # apt and npm in the VM go through the proxy.
+  je ensure-running
+  BOX=$box jb update "$@"
+}
+
+cmd_proxy_status() {
+  (($# == 0)) || bad "unexpected argument"
+  je proxy-status
+}
+
+cmd_proxy_setup() {
+  (($# == 0)) || bad "unexpected argument"
+  section "configuration ($ABOX_HOME)"
+  je init
+  section "CA"
+  je ca
+  section "git broker keys"
+  je git-broker-init
+  section "git broker image"
+  je git-broker-build
+  section "start"
+  je ensure-running
+  echo "egress proxy ready. Check $ABOX_HOME/egress.env (UPSTREAM_PROXY, POLICY_*) and the git brokers in $ABOX_HOME/git/brokers.conf."
+}
+
+cmd_proxy_update() {
+  case "${1:-}:$#" in :0 | --latest:1) ;; *) bad "unexpected argument '$1'" ;; esac
+  exec just --justfile "$egress_just" update "$@"
+}
+
+# ------------------------------------------------------------------------------------------- main
+
+command=${1:-}
+(($#)) && shift
+case $command in
+  run) cmd_run "$@" ;;
+  shell) cmd_shell "$@" ;;
+  code) cmd_code "$@" ;;
+  tunnel) cmd_tunnel "$@" ;;
+  stop) cmd_stop "$@" ;;
+  list) cmd_list "$@" ;;
+  logs) cmd_logs "$@" ;;
+  denied) cmd_denied "$@" ;;
+  policy) cmd_policy "$@" ;;
+  cred-add) cmd_cred_add "$@" ;;
+  cred-list) cmd_cred_list "$@" ;;
+  cred-rm) cmd_cred_rm "$@" ;;
+  new) cmd_new "$@" ;;
+  up) cmd_up "$@" ;;
+  update) cmd_update "$@" ;;
+  destroy) cmd_destroy "$@" ;;
+  check) cmd_check "$@" ;;
+  skills) cmd_skills "$@" ;;
+  instructions) cmd_instructions "$@" ;;
+  mcp) cmd_mcp "$@" ;;
+  root) cmd_root "$@" ;;
+  proxy-status) cmd_proxy_status "$@" ;;
+  proxy-setup) cmd_proxy_setup "$@" ;;
+  proxy-update) cmd_proxy_update "$@" ;;
+  # Helpers for the completion (scripts/abox).
+  _boxes) boxes ;;
+  _workspace) box_var "${1:-}" WORKSPACE; echo ;;
+  _tunnelports) (. "$(box_env "${1:-}")" && printf '%s\n' ${TUNNEL_PORTS:-}) ;;
+  _agents) printf '%s\nshell\n' "$(box_var "${1:-}" AGENT)" ;;
+  _agentnames) grep -Ev '^[[:space:]]*(#|$)' "$abox_dir/box/guest/agents.conf" | cut -d= -f1 | tr -d ' ' | grep -vx shell ;;
+  _credhosts) je credentials list --box "${1:-}" 2>/dev/null | awk '$1 ~ /\./ {print $1}' ;;
+  _boxinfo) (. "$(box_env "${1:-}")" && printf '%s\t%s\t%s\n' "${AGENT:-?}" "$(vm_status "$1")" "${WORKSPACE:-?}") ;;
+  *)
+    echo "abox-core: unknown command '$command' (use scripts/abox)" >&2
+    exit 2 ;;
+esac

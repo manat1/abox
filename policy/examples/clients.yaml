@@ -1,0 +1,19 @@
+# VM identities for Proxy-Authorization (Basic auth: <client-name>:<token>).
+# Copy to clients.yaml or better use `just add-client <name> --group <group>`, which
+# generates a random token, stores only its hash and prints the token once.
+#
+#   token_hash:    sha256 of the token (tokens are 256-bit random values)
+#   groups:        referenced by `groups:` in policy.yaml rules
+#   source_cidrs:  optional; the VM may only authenticate from these networks
+#   disabled:      optional; revokes the identity (also for already open connections)
+
+clients:
+  vm-agent-01:
+    description: Example agent VM
+    token_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    groups: [agents]
+    source_cidrs: [10.0.0.0/24]
+  vm-build-01:
+    token_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    groups: [build]
+    disabled: true

@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+"""abox - boxes (Lima VMs for coding agents) and their egress proxy.
+
+  abox [--box <box>]                                   interactive CLI (prompt abox> or abox-<box>>)
+  abox <command> [--box <box>] [<options>] [-- ARGS]   run one command
+  abox help [<command>]                                commands, details of a command
+
+The same syntax works in the interactive CLI; there `target <box>` selects a box so that --box can be left out
+(prompt abox-<box>>), `untarget`/`clear` goes back to global mode and `exit` leaves the CLI. Command help:
+COMMANDS below. This script parses and checks the arguments; scripts/abox-core (bash) does the work.
+
+For the box user and the box administrator. Developers of abox use the Justfiles in egress/ and box/.
+
+Locations (same defaults: box/abox_paths.py, the Justfiles):
+  repository   this script's checkout (resolved through the symlink of `just install`; ABOX_DIR overrides)
+  ABOX_HOME    own configuration, default ~/.config/abox
+  ABOX_STATE   secrets and runtime data, default ~/.local/state/abox (also the CLI history)
+
+Install once, in the repository root (a symlink to this file, so updates of the checkout apply directly):
+  just install
+Zsh completion, in ~/.zshrc after compinit:
+  eval "$(abox --zsh-completion)"
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+REPO = Path(os.environ.get("ABOX_DIR") or Path(__file__).resolve().parent.parent)
+CORE = REPO / "scripts" / "abox-core"
+ABOX_HOME = Path(os.environ.get("ABOX_HOME") or Path.home() / ".config" / "abox")
+ABOX_STATE = Path(os.environ.get("ABOX_STATE") or Path.home() / ".local" / "state" / "abox")
+HISTORY = ABOX_STATE / "history"
+IDENTITIES = ("shell", "vscode")
+
+
+# ------------------------------------------------------------------------------------------- commands
+
+@dataclass
+class Opt:
+    flags: tuple[str, ...]
+    dest: str
+    kind: str = "flag"  # flag | value | multi (repeatable value)
+    metavar: str = ""
+    complete: str = ""  # completion of the value: box, project, agent, agentname, identity, host, port, dir
+    type: Optional[Callable] = None
+    choices: Optional[tuple[str, ...]] = None
+    required: bool = False
+
+
+@dataclass
+class Command:
+    name: str  # "denied", "cred add"
+    scope: str  # global | box | mixed (global without box, box view with one)
+    synopsis: str  # arguments after the command, without --box
+    summary: str
+    details: str
+    core: Callable[[argparse.Namespace, Optional[str], list], list]  # (args, box, ARGS after --) -> abox-core argv
+    opts: list = field(default_factory=list)
+    positional: str = ""  # name of a positional argument (only: new <box>)
+    passthrough: bool = False  # takes ARGS/CMD after --
+    section: str = ""
+
+
+def positive_int(value: str) -> int:
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError(f"'{value}' is not a positive number")
+    return int(value)
+
+
+PROJECT = Opt(("--project", "-p"), "project", "value", "<p>", "project")
+SHOW = Opt(("--show",), "show")
+
+# Sections of the overview, in this order.
+GLOBAL, MIXED, BOX, SESSION = "Global", "Global or box (without box: all boxes; with box: that box)", \
+    "Box (needs --box <box> or a target)", "Interactive CLI only"
+
+COMMANDS: list = [
+    Command("list", "global", "", "boxes and proxy",
+            "Boxes with agent, port, VM state and workspace, and the state of the egress proxy.",
+            lambda a, b, r: ["list"], section=GLOBAL),
+    Command("new", "global", "<box> --agent <agent> [--workspace <dir>]", "define a box (CLI: then target it)",
+            """Defines a box: box.env and policy.yaml in $ABOX_HOME/boxes/<box>/. In the interactive CLI the new box
+becomes the target. Then: up.
+  <box>                a-z, 0-9, -; max 31 characters
+  --agent <agent>      copilot, claude or pi
+  --workspace <dir>    host directory for /workspace (default: ~/Workspace/agent-workspace-<box>)""",
+            lambda a, b, r: ["new", a.box_name, a.agent] + ([os.path.expanduser(a.workspace)] if a.workspace else []),
+            [Opt(("--agent",), "agent", "value", "<agent>", "agentname", required=True),
+             Opt(("--workspace",), "workspace", "value", "<dir>", "dir")],
+            positional="box_name", section=GLOBAL),
+    Command("proxy status", "global", "", "proxy running?",
+            """Whether the egress proxy and git broker containers run (MCP lab: optional), their published ports
+(host->container), and whether the proxy answers. Exit code 1 if not.""",
+            lambda a, b, r: ["proxy-status"], section=GLOBAL),
+    Command("proxy setup", "global", "", "set up the proxy",
+            """Sets up the egress proxy once: $ABOX_HOME/egress.env, git/brokers.conf and git policies (from the examples), CA, git broker
+keys, broker image; then starts it. Idempotent: existing files are kept.""",
+            lambda a, b, r: ["proxy-setup"], section=GLOBAL),
+    Command("proxy update", "global", "[--latest]", "update the proxy",
+            """Pulls/rebuilds the proxy and git broker images and recreates running containers.
+  --latest             first move the pinned mitmproxy/alpine versions to the newest release""",
+            lambda a, b, r: ["proxy-update"] + (["--latest"] if a.latest else []),
+            [Opt(("--latest",), "latest")], section=GLOBAL),
+
+    Command("logs", "mixed", "[--connections] [--all]", "proxy logs (until Ctrl-C)",
+            """Follows the proxy and git broker logs until Ctrl-C; only those of the box if there is one.
+  --connections        also the per-connection lines
+  --all                all boxes, even with a target""",
+            lambda a, b, r: ["logs"] + ([b] if b else []) + (["-a"] if a.connections else []),
+            [Opt(("--connections",), "connections")], section=MIXED),
+    Command("skills", "mixed", "[--all]", "skills",
+            """Without box: all skills (own in $ABOX_HOME/skills/, defaults of abox) with the agents they are for.
+With box: the skills for its agent (* = selected in SKILLS of the box.env), whether the VM has them (up
+installs them) and project skills in the workspace (.claude/skills, …; reported only).
+  --all                all skills, even with a target""",
+            lambda a, b, r: ["skills"] + ([b] if b else []), section=MIXED),
+    Command("instructions", "mixed", "[--show] [--all]", "instruction files",
+            """Without box: all instruction files (own in $ABOX_HOME/instructions/, defaults of abox) with their length
+(they are loaded with every request).
+With box: the files of INSTRUCTIONS in the box.env (*, in this order: base, then extensions), whether the VM
+has them (up installs them) and project instruction files in the workspace (CLAUDE.md, AGENTS.md, …;
+reported only).
+  --show               print the instructions file the box agent gets (needs a box)
+  --all                all instruction files, even with a target""",
+            lambda a, b, r: ["instructions"] + ([b] if b else []) + (["--show"] if a.show else []),
+            [SHOW], section=MIXED),
+    Command("mcp", "mixed", "[--show] [--all]", "MCP servers",
+            """Without box: all MCP servers (own in $ABOX_HOME/mcp/, defaults of abox) with their URL.
+With box: the servers of MCP_SERVERS in the box.env (*), whether the VM has them (up installs the agent's
+MCP configuration, without secrets) and, per server, whether the box policy allows the agent to connect and
+whether the proxy has its token (cred add).
+  --show               print the MCP configuration the box agent gets (needs a box)
+  --all                all MCP servers, even with a target""",
+            lambda a, b, r: ["mcp"] + ([b] if b else []) + (["--show"] if a.show else []),
+            [SHOW], section=MIXED),
+
+    Command("run", "box", "[--project <p>] [--agent <a>] [-- ARGS]", "run the agent",
+            """Runs the agent in /workspace/<p>; starts the proxy and the box if needed.
+  --project, -p <p>    directory in the box workspace, i.e. /workspace/<p> ("." or omitted: /workspace)
+  --agent <a>          the box agent (default) or "shell"
+  ARGS                 passed to the agent""",
+            lambda a, b, r: ["run", b, a.project or "."] + ([a.agent] if a.agent else []) + (["--", *r] if r else []),
+            [PROJECT, Opt(("--agent",), "agent", "value", "<a>", "agent")], passthrough=True, section=BOX),
+    Command("shell", "box", "[--project <p>] [-- CMD]", "shell as agent",
+            """Shell in /workspace/<p>, or runs CMD (user agent, identity <box>.shell, no sudo).
+  --project, -p <p>    directory in the box workspace ("." or omitted: /workspace)""",
+            lambda a, b, r: ["shell", b, a.project or "."] + (["--", *r] if r else []),
+            [PROJECT], passthrough=True, section=BOX),
+    Command("root", "box", "[--project <p>] [-- CMD]", "shell as root",
+            """Root shell in /workspace/<p>, or runs CMD as root (Lima admin + sudo).
+  --project, -p <p>    directory in the box workspace ("." or omitted: /workspace)""",
+            lambda a, b, r: ["root", b, a.project or "."] + (["--", *r] if r else []),
+            [PROJECT], passthrough=True, section=BOX),
+    Command("vscode", "box", "[--project <p>]", "open VS Code",
+            """Opens /workspace/<p> in VS Code via Remote-SSH (host abox-<box>, user agent, identity <box>.vscode).
+Sets up the SSH access if needed (adds an Include to ~/.ssh/config, with backup).
+  --project, -p <p>    directory in the box workspace ("." or omitted: /workspace)""",
+            lambda a, b, r: ["code", b, a.project or "."], [PROJECT], section=BOX),
+    Command("tunnel", "box", "[--port <port>]...", "box ports on localhost (until Ctrl-C)",
+            """Forwards localhost:<port> of the host to localhost:<port> in the box (SSH as agent, host abox-<box>), until
+Ctrl-C. Services in the box may listen on localhost, 127.0.0.1, ::1 or 0.0.0.0. Only the host's 127.0.0.1
+is bound.
+  --port <port>        <port> or <host port>:<box port>, repeatable;
+                       default: TUNNEL_PORTS in $ABOX_HOME/boxes/<box>/box.env""",
+            lambda a, b, r: ["tunnel", b, *a.port],
+            [Opt(("--port",), "port", "multi", "<port>", "port")], section=BOX),
+    Command("up", "box", "", "set up and start",
+            "Sets up and starts the box: proxy identities, VM (created if missing), credentials. Idempotent.",
+            lambda a, b, r: ["up", b], section=BOX),
+    Command("stop", "box", "", "stop the box",
+            "Stops the box; also the proxy if this stopped the last running box.",
+            lambda a, b, r: ["stop", b], section=BOX),
+    Command("update", "box", "[--recreate]", "update the box",
+            """Updates VM config (abox.yaml, guest/, box.env), credentials, apt packages and agent CLIs.
+  --recreate           new VM, deletes agent logins and all data outside /workspace""",
+            lambda a, b, r: ["update", b] + (["--recreate"] if a.recreate else []),
+            [Opt(("--recreate",), "recreate")], section=BOX),
+    Command("destroy", "box", "[--yes]", "remove the box",
+            """Removes the VM (incl. agent logins), proxy identities, git broker keys and secrets of the box.
+Kept: $ABOX_HOME/boxes/<box>/ (box.env, policy.yaml) and the workspace; up creates the box again.
+  --yes, -y            do not ask first""",
+            lambda a, b, r: ["destroy", b] + (["--yes"] if a.yes else []),
+            [Opt(("--yes", "-y"), "yes")], section=BOX),
+    Command("check", "box", "", "checks, versions",
+            """Runs all checks (box.env, policies, proxy, VM config, credentials, skills, instructions, MCP servers,
+self-test) and shows versions.
+Project skills and instruction files in the workspace (.claude/skills, CLAUDE.md, …) are reported, not
+checked.""",
+            lambda a, b, r: ["check", b], section=BOX),
+    Command("denied", "box", "[--days <n>]", "denied requests",
+            """Requests of the box denied by the proxy or git broker in the last <n> days, grouped by identity and
+host. Allow a host: policy.
+  --days, -d <n>       time window in days (default 7)""",
+            lambda a, b, r: ["denied", b, str(a.days)],
+            [Opt(("--days", "-d"), "days", "value", "<n>", type=positive_int)], section=BOX),
+    Command("policy", "box", "", "edit the box policy",
+            """Opens $ABOX_HOME/boxes/<box>/policy.yaml in $VISUAL / $EDITOR (else VS Code or vi) and checks it after
+saving. The rules apply to this box only; the proxy picks up changes within seconds.""",
+            lambda a, b, r: ["policy", b], section=BOX),
+    Command("cred add", "box", "[--identity <id>]...", "add credentials",
+            """Stores Authorization/Cookie headers from a cURL command (browser DevTools: "Copy as cURL") or a bare token
+(API key: asks for the host or URL, stored as "Authorization: Bearer <token>"); the proxy inserts them into
+allowed requests of this box. Granted to the box agent.
+Per entry: Enter reads the clipboard and clears it (p paste), shows host and header kinds, Enter saves and
+restarts the proxy ([Y/n]). Repeats until q.
+  --identity <id>      also grant to shell or vscode, repeatable""",
+            lambda a, b, r: ["cred-add", b, *a.identity],
+            [Opt(("--identity",), "identity", "multi", "<id>", "identity", choices=IDENTITIES)], section=BOX),
+    Command("cred list", "box", "", "list credentials",
+            "Credentials of the box: host, header kinds and identities (never the values).",
+            lambda a, b, r: ["cred-list", b], section=BOX),
+    Command("cred rm", "box", "--host <host>", "remove credentials",
+            """Removes the credentials of the box for <host>.
+  --host <host>        the host, as cred list shows it""",
+            lambda a, b, r: ["cred-rm", b, a.host],
+            [Opt(("--host",), "host", "value", "<host>", "host", required=True)], section=BOX),
+]
+BY_NAME = {c.name: c for c in COMMANDS}
+GROUPS = {"cred": "credentials of a box", "proxy": "the egress proxy"}  # commands with sub-commands
+
+ALIASES = {
+    "sh": "shell", "code": "vscode", "forward": "tunnel", "down": "stop", "ls": "list",
+    "cred-add": "cred add", "cred-list": "cred list", "cred-rm": "cred rm", "cred-remove": "cred rm",
+    "proxy-status": "proxy status", "proxy-setup": "proxy setup", "proxy-update": "proxy update",
+    "update-proxy": "proxy update",
+}
+SUB_ALIASES = {"remove": "rm", "ls": "list"}
+
+# Commands of the interactive CLI only: (usage, summary, details).
+SESSION_COMMANDS = {
+    "target": ("[<box>]", "select a box (prompt abox-<box>>); without <box>: show it",
+               """Selects the box for the following commands, so --box can be left out; the prompt becomes abox-<box>>.
+Shows agent, VM state and workspace. --box of a command overrides the target for that command.
+Without <box>: shows the current target. Global commands work with a target, too."""),
+    "untarget": ("", "back to global mode (prompt abox>); also: clear",
+                 "Removes the target; the prompt becomes abox>. Alias: clear (Ctrl-L clears the screen)."),
+    "help": ("[<command> [<sub-command>]]", "commands, details of a command",
+             "Without <command>: all commands. With <command>: its details (also: <command> --help)."),
+    "exit": ("", "leave abox; also: quit, Ctrl-D", "Leaves the interactive CLI. Aliases: quit, \\q, Ctrl-D."),
+}
+SESSION_ALIASES = {"clear": "untarget", "quit": "exit", "\\q": "exit", "?": "help"}
+
+
+class UsageError(Exception):
+    def __init__(self, message: str, command: Optional[str] = None):
+        super().__init__(message)
+        self.command = command
+
+
+class ShowHelp(Exception):
+    def __init__(self, topic: list):
+        super().__init__("help")
+        self.topic = topic
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):  # raise instead of printing and exiting: the interactive CLI goes on
+        raise UsageError(message)
+
+
+def build_parser(cmd: Command) -> Parser:
+    p = Parser(prog=cmd.name, add_help=False, allow_abbrev=False)
+    if cmd.positional:
+        p.add_argument(cmd.positional)
+    if cmd.scope in ("box", "mixed"):
+        p.add_argument("--box", "-b", dest="box")
+    if cmd.scope == "mixed":
+        p.add_argument("--all", dest="all", action="store_true")
+    for o in cmd.opts:
+        if o.kind == "flag":
+            p.add_argument(*o.flags, dest=o.dest, action="store_true")
+        elif o.kind == "value":
+            p.add_argument(*o.flags, dest=o.dest, type=o.type, choices=o.choices, required=o.required)
+        else:
+            p.add_argument(*o.flags, dest=o.dest, action="append", default=[], choices=o.choices)
+    if cmd.name == "denied":
+        p.set_defaults(days=7)
+    return p
+
+
+# ------------------------------------------------------------------------------------------- boxes
+
+def boxes() -> list:
+    d = ABOX_HOME / "boxes"
+    return sorted(p.parent.name for p in d.glob("*/box.env")) if d.is_dir() else []
+
+
+def check_box(box: str, cmd: Optional[str] = None) -> str:
+    if box not in boxes():
+        raise UsageError(f"unknown box '{box}' (boxes: {' '.join(boxes()) or 'none; define one with new'})", cmd)
+    return box
+
+
+def core_output(*argv: str) -> str:
+    """Output of an abox-core helper (completion, box info); empty on errors."""
+    try:
+        return subprocess.run([str(CORE), *argv], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def box_info(box: str) -> str:
+    parts = core_output("_boxinfo", box).rstrip("\n").split("\t")
+    if len(parts) != 3:
+        return box
+    agent, status, ws = parts
+    home = str(Path.home())
+    ws = "~" + ws[len(home):] if ws.startswith(home + "/") else ws
+    return f"{box}: {agent}, {status or 'not created (up)'}, workspace {ws}"
+
+
+# ------------------------------------------------------------------------------------------- parsing
+
+@dataclass
+class Invocation:
+    command: Command
+    box: Optional[str]
+    core: list
+    env: dict
+
+
+def resolve(argv: list) -> tuple:
+    """(command name, remaining arguments) for argv[0] (and argv[1] for cred/proxy); aliases resolved."""
+    name = ALIASES.get(argv[0], argv[0])
+    rest = argv[1:]
+    if " " in name:
+        return name, rest
+    if name in GROUPS:
+        subs = [c.name.split()[1] for c in COMMANDS if c.name.startswith(name + " ")]
+        if not rest or rest[0] in ("-h", "--help"):
+            raise ShowHelp([name])
+        sub = SUB_ALIASES.get(rest[0], rest[0])
+        if sub not in subs:
+            raise UsageError(f"unknown sub-command '{rest[0]}' ({', '.join(subs)})", name)
+        return f"{name} {sub}", rest[1:]
+    if name not in BY_NAME:
+        raise UsageError(f"unknown command '{argv[0]}' (help: all commands)")
+    return name, rest
+
+
+def parse(argv: list, target: Optional[str], interactive: bool) -> Invocation:
+    name, rest = resolve(argv)
+    cmd = BY_NAME[name]
+    passthrough: list = []
+    if cmd.passthrough and "--" in rest:
+        i = rest.index("--")
+        rest, passthrough = rest[:i], rest[i + 1:]
+    if "-h" in rest or "--help" in rest:
+        raise ShowHelp(name.split())
+    if cmd.scope == "global" and ({"--box", "-b"} & set(rest) or any(a.startswith("--box=") for a in rest)):
+        raise UsageError("a global command, without --box", name)
+    try:
+        args = build_parser(cmd).parse_args(rest)
+    except UsageError as e:
+        raise UsageError(str(e), name) from None
+    box = None
+    if cmd.scope in ("box", "mixed"):
+        if cmd.scope == "mixed" and args.all:
+            if args.box:
+                raise UsageError("--all and --box exclude each other", name)
+        else:
+            box = args.box or target
+        if box:
+            check_box(box, name)
+        elif cmd.scope == "box":
+            how = "--box <box> or target <box>" if interactive else "--box <box>"
+            raise UsageError(f"needs a box: {how} (boxes: {' '.join(boxes()) or 'none'})", name)
+        if getattr(args, "show", False) and not box:
+            raise UsageError("--show needs a box", name)
+    env = dict(os.environ)
+    return Invocation(cmd, box, cmd.core(args, box, passthrough), env)
+
+
+# ------------------------------------------------------------------------------------------- help
+
+class Style:
+    def __init__(self, stream):
+        on = stream.isatty() and not os.environ.get("NO_COLOR")
+        self.cmd, self.arg, self.head, self.dim, self.off = \
+            ("\033[1;36m", "\033[32m", "\033[1m", "\033[2m", "\033[0m") if on else ("",) * 5
+
+
+def synopsis(cmd: Command, interactive: bool, target: Optional[str]) -> str:
+    box = ""
+    if cmd.scope == "box":
+        box = "[--box <box>]" if interactive and target else "--box <box>"
+    elif cmd.scope == "mixed":
+        box = "[--box <box>]"
+    return " ".join(x for x in (box, cmd.synopsis) if x)
+
+
+def overview(interactive: bool, target: Optional[str], out=sys.stdout) -> None:
+    s = Style(out)
+    rows: list = []
+    if not interactive:
+        rows += [("#Usage", "", ""),
+                 ("abox", "[--box <box>]", "interactive CLI (with --box: with a target)"),
+                 ("abox <command>", "[--box <box>] [<options>] [-- ARGS]", "run one command"),
+                 ("abox help", "[<command>]", "details of a command (also: <command> --help)")]
+    section = None
+    for c in COMMANDS:
+        if c.section != section:
+            section = c.section
+            rows.append(("#" + section, "", ""))
+        rows.append((c.name, c.synopsis, c.summary))
+    rows.append(("#" + SESSION, "", ""))
+    for n, (args, summary, _) in SESSION_COMMANDS.items():
+        rows.append((n, args, summary))
+    width = max(len(a) + len(b) + 1 for a, b, _ in rows if not a.startswith("#")) + 3
+    if interactive and target:
+        print(f"{s.head}target: {target}{s.off} (--box <box> overrides it for one command)", file=out)
+    for name, args, summary in rows:
+        if name.startswith("#"):
+            print(f"{s.head}{name[1:]}{s.off}", file=out)
+            continue
+        pad = width - len(name) - len(args) - (1 if args else 0)
+        sep = " " if args else ""
+        print(f"  {s.cmd}{name}{s.off}{sep}{s.arg}{args}{s.off}{' ' * pad}{summary}", file=out)
+    print(f"\nboxes: {s.arg}{' '.join(boxes()) or '-'}{s.off}", file=out)
+    print(f"config: {ABOX_HOME}   state: {ABOX_STATE}   abox: {REPO}", file=out)
+
+
+def usage_line(cmd: Command, interactive: bool, target: Optional[str], s: Style) -> str:
+    prefix = "" if interactive else "abox "
+    args = synopsis(cmd, interactive, target)
+    return f"usage: {prefix}{s.cmd}{cmd.name}{s.off}{' ' if args else ''}{s.arg}{args}{s.off}"
+
+
+def details(topic: list, interactive: bool, target: Optional[str], out=sys.stdout) -> bool:
+    """Prints the details of a command (or of all sub-commands of cred/proxy); False if there is none."""
+    s = Style(out)
+    if not topic:
+        overview(interactive, target, out)
+        return True
+    name = ALIASES.get(topic[0], topic[0])
+    name = SESSION_ALIASES.get(name, name)
+    if len(topic) > 1 and name in GROUPS:
+        name = f"{name} {SUB_ALIASES.get(topic[1], topic[1])}"
+    if name in SESSION_COMMANDS:
+        args, _, text = SESSION_COMMANDS[name]
+        print(f"usage: {s.cmd}{name}{s.off}{' ' if args else ''}{s.arg}{args}{s.off}  (interactive CLI)", file=out)
+        print(indent(text), file=out)
+        return True
+    cmds = [c for c in COMMANDS if c.name == name or c.name.startswith(name + " ")]
+    if not cmds:
+        return False
+    for i, c in enumerate(cmds):
+        if i:
+            print(file=out)
+        print(usage_line(c, interactive, target, s), file=out)
+        print(indent(c.details), file=out)
+        if c.scope == "mixed" and i == len(cmds) - 1:
+            print("  (with a target: that box; --box: another box)", file=out)
+    return True
+
+
+def indent(text: str) -> str:
+    return "\n".join(("  " + line) if not line.startswith("  ") else line for line in text.splitlines())
+
+
+def usage_error(e: UsageError, interactive: bool, target: Optional[str]) -> None:
+    s = Style(sys.stderr)
+    where = ("" if interactive else "abox ") + (e.command or "")
+    print(f"{where.strip() or 'abox'}: {e}", file=sys.stderr)
+    cmd = BY_NAME.get(e.command or "")
+    if cmd:
+        print(usage_line(cmd, interactive, target, s), file=sys.stderr)
+    elif e.command in GROUPS:
+        for c in COMMANDS:
+            if c.name.startswith(e.command + " "):
+                print(usage_line(c, interactive, target, s), file=sys.stderr)
+
+
+# ------------------------------------------------------------------------------------------- completion
+
+def complete(words: list, text: str, target: Optional[str], interactive: bool) -> list:
+    """Candidates for `text`, the word after `words` (the words before it, without "abox")."""
+    def pick(items):
+        return sorted({i for i in items if i.startswith(text)})
+
+    words = list(words)
+    if interactive and words[:1] == ["abox"]:
+        words = words[1:]
+    if not interactive:
+        while len(words) >= 2 and words[0] in ("--box", "-b"):
+            target, words = words[1], words[2:]
+        if words in (["--box"], ["-b"]):
+            return pick(boxes())
+    if not words:
+        names = [c.name.split()[0] for c in COMMANDS] + ["help"]
+        if interactive:
+            names += list(SESSION_COMMANDS) + ["clear", "quit"]
+        elif text.startswith("-"):
+            names = ["--box", "--help", "--zsh-completion"]
+        return pick(names)
+    first = SESSION_ALIASES.get(words[0], ALIASES.get(words[0], words[0]))
+    if first == "help":
+        if len(words) == 1:
+            return pick([c.name.split()[0] for c in COMMANDS] + (list(SESSION_COMMANDS) if interactive else []))
+        if len(words) == 2 and words[1] in GROUPS:
+            return pick(c.name.split()[1] for c in COMMANDS if c.name.startswith(words[1] + " "))
+        return []
+    if first == "target":
+        return pick(boxes()) if len(words) == 1 else []
+    if first in SESSION_COMMANDS:
+        return []
+    if first in GROUPS:
+        if len(words) == 1:
+            return pick(c.name.split()[1] for c in COMMANDS if c.name.startswith(first + " "))
+        name, args = f"{first} {SUB_ALIASES.get(words[1], words[1])}", words[2:]
+    else:
+        name, args = first, words[1:]
+    cmd = BY_NAME.get(name)
+    if cmd is None or "--" in args:
+        return []
+    box = target
+    for i, a in enumerate(args[:-1]):
+        if a in ("--box", "-b"):
+            box = args[i + 1]
+    opts = list(cmd.opts)
+    if cmd.scope in ("box", "mixed"):
+        opts.append(Opt(("--box", "-b"), "box", "value", "<box>", "box"))
+    if cmd.scope == "mixed":
+        opts.append(Opt(("--all",), "all"))
+    prev = args[-1] if args else ""
+    for o in opts:
+        if prev in o.flags and o.kind != "flag":
+            return pick(complete_value(o.complete, text, box, o.choices))
+    if cmd.positional and not [a for a in args if not a.startswith("-")] and not text.startswith("-"):
+        return []  # the new box name
+    used = set(args)
+    flags = [o.flags[0] for o in opts if o.kind == "multi" or not (set(o.flags) & used)]
+    if cmd.passthrough:
+        flags.append("--")
+    return pick(flags + ["--help"]) if text.startswith("-") or not text else []
+
+
+def complete_value(kind: str, text: str, box: Optional[str], choices) -> list:
+    if choices:
+        return list(choices)
+    if kind == "box":
+        return boxes()
+    if kind == "agentname":
+        return core_output("_agentnames").split()
+    if not box or box not in boxes():
+        return []
+    if kind == "agent":
+        return core_output("_agents", box).split()
+    if kind == "host":
+        return core_output("_credhosts", box).split()
+    if kind == "port":
+        return core_output("_tunnelports", box).split()
+    if kind == "project":
+        ws = core_output("_workspace", box).strip()
+        return subdirs(Path(os.path.expanduser(ws)), text) if ws else []
+    if kind == "dir":
+        return subdirs(Path("/"), text)
+    return []
+
+
+def subdirs(root: Path, text: str) -> list:
+    """Directories below root matching text ("a/b" -> root/a/b*), as "a/bc/"; ~ and absolute paths for root /."""
+    head, _, tail = text.rpartition("/")
+    base = Path(os.path.expanduser(head or ".")) if root == Path("/") else root / head
+    if root == Path("/") and not head:
+        base = Path.cwd()
+    try:
+        entries = sorted(p.name for p in base.iterdir() if p.is_dir())
+    except OSError:
+        return []
+    prefix = head + "/" if head else ""
+    return [f"{prefix}{n}/" for n in entries if n.startswith(tail) and (tail.startswith(".") or not n.startswith("."))]
+
+
+def zsh_completion() -> str:
+    return r'''_abox() {
+  local -a reply dirs
+  reply=(${(f)"$(abox _complete "${(@)words[2,CURRENT]}" 2>/dev/null)"})
+  dirs=(${(M)reply:#*/})
+  reply=(${reply:#*/})
+  (( $#reply )) && compadd -- $reply
+  (( $#dirs )) && compadd -S '' -- $dirs
+  return 0
+}
+compdef _abox abox
+'''
+
+
+# ------------------------------------------------------------------------------------------- running
+
+def run_core(inv: Invocation) -> int:
+    """Runs abox-core as a child; Ctrl-C goes to the child (tunnel, logs, agent), not to the CLI."""
+    previous = signal.signal(signal.SIGINT, lambda *_: None)  # a handler, not SIG_IGN: exec resets it in the child
+    try:
+        return subprocess.run([str(CORE), *inv.core], env=inv.env).returncode
+    except OSError as e:
+        print(f"abox: {e}", file=sys.stderr)
+        return 1
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+class Repl:
+    def __init__(self, target: Optional[str]):
+        self.target = target
+        self.tty = sys.stdin.isatty()
+        self.status = 0
+
+    def prompt(self) -> str:
+        return f"abox-{self.target}> " if self.target else "abox> "
+
+    def setup_readline(self) -> None:
+        try:
+            import readline
+        except ImportError:
+            return
+        self.readline = readline
+        if "libedit" in (readline.__doc__ or ""):
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
+        readline.set_completer_delims(" \t\n")
+        readline.set_completer(self.completer)
+        readline.set_history_length(1000)
+        try:
+            readline.read_history_file(HISTORY)
+        except OSError:
+            pass
+
+    def save_history(self) -> None:
+        if not hasattr(self, "readline"):
+            return
+        try:
+            HISTORY.parent.mkdir(parents=True, exist_ok=True)
+            self.readline.write_history_file(HISTORY)
+        except OSError:
+            pass
+
+    def completer(self, text: str, state: int):
+        if state == 0:
+            line = self.readline.get_line_buffer()[: self.readline.get_begidx()]
+            try:
+                words = shlex.split(line)
+            except ValueError:
+                words = line.split()
+            try:
+                self.matches = complete(words, text, self.target, True)
+            except Exception:  # never break the prompt
+                self.matches = []
+        return self.matches[state] if state < len(self.matches) else None
+
+    def loop(self) -> int:
+        if self.tty:
+            self.setup_readline()
+            print(f"abox — boxes: {' '.join(boxes()) or 'none (new <box> --agent <agent>)'}")
+            print("'help' for commands, 'target <box>' to select a box, 'exit' to leave.")
+            if self.target:
+                print(box_info(self.target))
+        try:
+            while True:
+                try:
+                    line = input(self.prompt() if self.tty else "")
+                except KeyboardInterrupt:
+                    print()
+                    continue
+                except EOFError:
+                    if self.tty:
+                        print()
+                    return self.status
+                if self.execute(line) == "exit":
+                    return self.status
+        finally:
+            self.save_history()
+
+    def execute(self, line: str) -> Optional[str]:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            return None
+        try:
+            argv = shlex.split(line)
+        except ValueError as e:
+            print(f"abox: {e}", file=sys.stderr)
+            self.status = 2
+            return None
+        if argv[0] == "abox" and len(argv) > 1:
+            argv = argv[1:]  # pasted hints (abox up --box x) work, too
+        name = SESSION_ALIASES.get(argv[0], argv[0])
+        if name == "exit":
+            return "exit"
+        if name == "target":
+            return self.cmd_target(argv[1:])
+        if name == "untarget":
+            self.target = None
+            return None
+        if name == "help":
+            if not details(argv[1:], True, self.target):
+                print(f"help: unknown command '{' '.join(argv[1:])}'", file=sys.stderr)
+            return None
+        try:
+            inv = parse(argv, self.target, True)
+        except ShowHelp as h:
+            details(h.topic, True, self.target)
+            return None
+        except UsageError as e:
+            usage_error(e, True, self.target)
+            self.status = 2
+            return None
+        self.status = run_core(inv)
+        if inv.command.name == "new" and self.status == 0:
+            self.target = inv.core[1]
+            print(box_info(self.target))
+        return None
+
+    def cmd_target(self, args: list) -> None:
+        if not args:
+            print(box_info(self.target) if self.target else "no target (target <box>)")
+        elif len(args) > 1:
+            print("target: one box", file=sys.stderr)
+        else:
+            try:
+                self.target = check_box(args[0], "target")
+            except UsageError as e:
+                print(f"target: {e}", file=sys.stderr)
+                return
+            print(box_info(self.target))
+
+
+def main(argv: list) -> int:
+    if not CORE.is_file():
+        print(f"abox: no abox repository at {REPO} (set ABOX_DIR)", file=sys.stderr)
+        return 1
+    if argv and argv[0].startswith("_"):  # helpers for the zsh completion
+        if argv[0] == "_complete":
+            words = argv[1:] or [""]
+            print("\n".join(complete(words[:-1], words[-1], None, False)))
+            return 0
+        os.execv(str(CORE), [str(CORE), *argv])
+    if argv[:1] == ["--zsh-completion"]:
+        print(zsh_completion(), end="")
+        return 0
+    target = None
+    try:
+        while argv and (argv[0] in ("--box", "-b") or argv[0].startswith("--box=")):
+            if "=" in argv[0]:
+                target, argv = argv[0].split("=", 1)[1], argv[1:]
+            elif len(argv) < 2:
+                raise UsageError("--box needs a box")
+            else:
+                target, argv = argv[1], argv[2:]
+            check_box(target)
+        if not argv:
+            return Repl(target).loop()
+        if argv[0] in ("help", "-h", "--help"):
+            if details(argv[1:], False, target):
+                return 0
+            raise UsageError(f"unknown command '{' '.join(argv[1:])}'", None)
+        if argv[0] in SESSION_COMMANDS or argv[0] in SESSION_ALIASES:
+            raise UsageError(f"'{argv[0]}' works in the interactive CLI only (abox)")
+        inv = parse(argv, target, False)
+    except ShowHelp as h:
+        details(h.topic, False, target)
+        return 0
+    except UsageError as e:
+        usage_error(e, False, target)
+        return 2
+    os.execve(str(CORE), [str(CORE), *inv.core], inv.env)
+    return 1  # not reached
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

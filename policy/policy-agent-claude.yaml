@@ -1,0 +1,24 @@
+# Anthropic models: Claude Code (identities <box>.claude, VS Code sessions of Claude boxes) and pi with the
+# Anthropic provider. Included by policy.yaml with the scope groups [abox-claude, abox-pi]; the rules have no
+# own groups, the scope decides who gets them.
+# Telemetry (statsig.anthropic.com) is blocked globally in policy.yaml (deny-telemetry).
+
+rules:
+  - name: anthropic-api
+    description: Anthropic model API (messages, models, token counting) and the OAuth endpoints under /api/oauth.
+    match:
+      hosts: [api.anthropic.com]
+    action: allow
+
+  - name: anthropic-login
+    description: >-
+      Login of Claude Code and pi (OAuth with a Claude subscription or console account). The authorize page is
+      opened in the browser on the host; the CLI needs the token and profile endpoints.
+      To be narrowed to the paths seen in `just logs` (egress/).
+    match:
+      hosts: [
+        console.anthropic.com, 
+        platform.claude.com, 
+        claude.ai
+      ]
+    action: allow

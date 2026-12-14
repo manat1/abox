@@ -1,0 +1,964 @@
+#!/bin/bash
+# agentctl - start coding agents with their own egress proxy identity.
+#
+#   agentctl list                                 agents of this box and credential state
+#   agentctl run [--workdir DIR] <agent> [-- ARGS]   start an agent as user "agent"
+#   agentctl creds set <name> [--client CLIENT]   store a proxy token (read from stdin)
+#   agentctl creds set-ssh-key <agent>            store the agent's git SSH private key (stdin)
+#   agentctl creds list | creds remove <name>
+#   agentctl git-hostkey                          pin the git broker host key (public key on stdin)
+#   agentctl vscode-authorize                     allow a VS Code Remote-SSH key to log in as "agent" (stdin)
+#   agentctl vscode-env                           prepare proxy/CA/git environment for VS Code Remote
+#   agentctl check [<name>...]                    verify proxy authentication
+#   agentctl update                               install/upgrade the agent CLIs (npm -g)
+#   agentctl tools                                install/upgrade the extra tools (gh, rsvg-convert, drawio)
+#   agentctl status                               firewall, credentials, rootless Docker
+#   agentctl skills sync                          install the box skills (tar on stdin, from box/skills.py pack)
+#   agentctl skills list | skills hash            installed skills and their links / sha256 of the selection
+#   agentctl instructions sync                    install the box instructions (file on stdin, instructions.py render)
+#   agentctl instructions list | instructions hash   state of the link / sha256 of the installed file
+#   agentctl mcp sync <agent>                     install the box MCP servers (JSON on stdin, mcp.py render)
+#   agentctl mcp list | mcp hash                  state of the link / sha256 of the installed file
+#
+# A box has one agent (BOX_AGENT in egress.env, Lima param Agent) plus "shell"; other agents in agents.conf
+# cannot be started and their CLIs are not installed. Empty BOX_AGENT = all agents (boxes before abox).
+# Credentials live in /etc/abox/credentials (root, 0600). The agent process only receives its
+# own token via its environment. Credential "docker" is used by the rootless Docker daemon for pulls.
+# Credential "system" (VM identity) comes from the Lima param EgressToken and is used by root only.
+# Git over SSH (GIT_HOSTS, "host[=port] ...", e.g. "gitlab.example.com=2223 github.com=2222") is redirected
+# to the git SSH broker instance of the egress proxy for that host (one port per upstream, default
+# EGRESS_GIT_PORT), authenticated with the agent's own SSH key. Per-run files (SSH key, Docker client config)
+# live in /run/user/<uid>/abox/<agent> (tmpfs, never on disk).
+# Skills (skills/ in the repository, SKILLS in box.env) live root-owned in /opt/abox/skills; the skill directory
+# of the box agent (SKILL_DIR) gets one symlink per skill, created as the agent user. Global instructions
+# (instructions/ in the repository, INSTRUCTIONS in box.env) are one root-owned file in /opt/abox/instructions,
+# linked as the agent's personal instructions file (INSTRUCTIONS_FILE). MCP servers (mcp/ in the repository,
+# MCP_SERVERS in box.env) are one root-owned JSON file in /opt/abox/mcp (no secrets: the egress proxy injects
+# tokens), linked as the agent's MCP configuration (MCP_FILE).
+set -euo pipefail
+
+CONF_DIR=/etc/abox
+CRED_DIR=$CONF_DIR/credentials
+AGENTS_CONF=$CONF_DIR/agents.conf
+AGENT_USER=agent
+CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+NO_PROXY_LIST=localhost,127.0.0.1,::1
+GIT_KNOWN_HOSTS=$CONF_DIR/git_known_hosts
+# Identity of VS Code Remote-SSH sessions (user "agent", not started by agentctl run).
+VSCODE=vscode
+VSCODE_AUTHORIZED_KEYS=/etc/ssh/authorized_keys/agent
+BROKER_ALIAS=abox-git-broker
+# npm package of each agent CLI (agents without an entry, e.g. shell, need no package).
+declare -A NPM_PACKAGE=(
+  [copilot]=@github/copilot
+  [claude]=@anthropic-ai/claude-code
+  [pi]=@earendil-works/pi-coding-agent
+)
+# Personal skill directory of each agent CLI, relative to the agent's home.
+declare -A SKILL_DIR=(
+  [claude]=.claude/skills
+  [copilot]=.copilot/skills
+  [pi]=.pi/agent/skills
+)
+SKILLS_ROOT=/opt/abox/skills
+SKILLS_HASH=$SKILLS_ROOT/.abox-sha256
+# Same limit as box/skills.py (MAX_BYTES).
+SKILLS_MAX_BYTES=$((10 * 1024 * 1024))
+# Personal (global) instructions file of each agent CLI, relative to the agent's home.
+declare -A INSTRUCTIONS_FILE=(
+  [claude]=.claude/CLAUDE.md
+  [copilot]=.copilot/copilot-instructions.md
+  [pi]=.pi/agent/AGENTS.md
+)
+# Files that take precedence over INSTRUCTIONS_FILE in the same directory (reported by instructions list).
+declare -A INSTRUCTIONS_OVERRIDE=(
+  [pi]=.pi/agent/AGENTS.override.md
+)
+INSTRUCTIONS_ROOT=/opt/abox/instructions
+INSTRUCTIONS_PATH=$INSTRUCTIONS_ROOT/AGENTS.md
+INSTRUCTIONS_HASH=$INSTRUCTIONS_ROOT/.abox-sha256
+# Same limit as box/instructions.py (MAX_BYTES).
+INSTRUCTIONS_MAX_BYTES=$((64 * 1024))
+# MCP configuration of each agent CLI (absolute; in the home linked as the agent user, otherwise as root).
+# claude: managed configuration, the only MCP servers Claude Code uses (also in VS Code), not changeable by it.
+declare -A MCP_FILE=(
+  [claude]=/etc/claude-code/managed-mcp.json
+  [copilot]=/home/$AGENT_USER/.copilot/mcp-config.json
+  [pi]=/home/$AGENT_USER/.pi/agent/mcp.json
+)
+MCP_ROOT=/opt/abox/mcp
+MCP_PATH=$MCP_ROOT/mcp.json
+MCP_AGENT=$MCP_ROOT/.abox-agent
+MCP_HASH=$MCP_ROOT/.abox-sha256
+# Same limit as box/mcp.py (MAX_BYTES).
+MCP_MAX_BYTES=$((64 * 1024))
+# pi's dependencies need their install scripts (npm allowScripts protection).
+NPM_ALLOW_SCRIPTS=@google/genai,protobufjs,@anthropic-ai/claude-code
+# Extra tools (agentctl tools): GitHub CLI from its apt repository, SVG renderer, draw.io desktop (headless
+# export through Xvfb, wrapper drawio-export). The draw.io .deb comes from the GitHub releases (newest).
+GH_KEYRING=/etc/apt/keyrings/githubcli-archive-keyring.gpg
+GH_KEY_URL=https://cli.github.com/packages/githubcli-archive-keyring.gpg
+GH_REPO_URL=https://cli.github.com/packages
+TOOL_PACKAGES=(gh librsvg2-bin xvfb xauth fonts-dejavu-core fonts-liberation2)
+DRAWIO_RELEASES=https://github.com/jgraph/drawio-desktop/releases
+
+die() { echo "agentctl: $*" >&2; exit 1; }
+
+need_root() {
+  if [[ $EUID -ne 0 ]]; then
+    sudo -n true 2>/dev/null || die "must be run by the Lima admin user (sudo), not by the agent user"
+    exec sudo -- "$0" "$@"
+  fi
+}
+
+valid_name() { [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] || die "invalid name: $1"; }
+
+# True if the agent may run in this box: the box agent and "shell" (all agents if BOX_AGENT is empty).
+agent_allowed() {
+  local box_agent
+  box_agent=$(. "$CONF_DIR/egress.env" && printf '%s' "${BOX_AGENT:-}")
+  [[ -z $box_agent || $1 == "$box_agent" || $1 == shell ]]
+}
+
+agent_command() {
+  local name=$1 key value
+  agent_allowed "$name" || return 1
+  while IFS='=' read -r key value; do
+    [[ -z $key || $key == \#* ]] && continue
+    if [[ ${key// /} == "$name" ]]; then
+      printf '%s\n' "$value"
+      return 0
+    fi
+  done <"$AGENTS_CONF"
+  return 1
+}
+
+agent_names() {
+  local name
+  while read -r name; do
+    agent_allowed "$name" && printf '%s\n' "$name"
+  done < <(grep -Ev '^\s*(#|$)' "$AGENTS_CONF" | cut -d= -f1 | tr -d ' ')
+  return 0
+}
+
+egress_env() {
+  # shellcheck source=/dev/null
+  . "$CONF_DIR/egress.env"
+}
+
+# Sets CLIENT and TOKEN from a credential file.
+load_cred() {
+  local file=$CRED_DIR/$1 key value
+  [[ -f $file ]] || return 1
+  CLIENT="" TOKEN=""
+  while IFS='=' read -r key value; do
+    case $key in
+      CLIENT) CLIENT=$value ;;
+      TOKEN) TOKEN=$value ;;
+    esac
+  done <"$file"
+  [[ -n $CLIENT && -n $TOKEN ]]
+}
+
+proxy_url() { echo "http://$CLIENT:$TOKEN@$EGRESS_PROXY_HOST:$EGRESS_PROXY_PORT"; }
+
+agent_uid() { id -u "$AGENT_USER"; }
+
+as_agent() {
+  local uid
+  uid=$(agent_uid)
+  runuser -u "$AGENT_USER" -- env -i HOME="/home/$AGENT_USER" PATH=/usr/bin:/bin \
+    XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+}
+
+# Returns the HTTP status of an unauthenticated-looking request through the proxy (407 = bad credentials).
+auth_status() {
+  curl -s -o /dev/null -w '%{http_code}' --max-time 10 --noproxy '' --proxy "$(proxy_url)" \
+    http://abox-auth-check.invalid/ || true
+}
+
+# ------------------------------------------------------------------ commands
+
+cmd_list() {
+  local name state
+  printf '%-12s %-28s %s\n' AGENT CLIENT COMMAND
+  while read -r name; do
+    if [[ $EUID -eq 0 ]] && load_cred "$name"; then state=$CLIENT; else state="-"; fi
+    [[ $EUID -ne 0 ]] && state="(sudo to show)"
+    printf '%-12s %-28s %s\n' "$name" "$state" "$(agent_command "$name")"
+  done < <(agent_names)
+}
+
+cmd_creds() {
+  local sub=${1:-}
+  shift || true
+  case $sub in
+    set)
+      need_root creds set "$@"
+      local name=${1:-} client=""
+      [[ -n $name ]] || die "usage: agentctl creds set <name> [--client CLIENT] < token"
+      shift
+      [[ ${1:-} == --client ]] && client=${2:?--client needs a value}
+      valid_name "$name"
+      [[ $name == system ]] && die "the system credential is set via the Lima param EgressToken"
+      if [[ $name != docker && $name != "$VSCODE" ]]; then
+        agent_command "$name" >/dev/null || die "unknown agent '$name' (see $AGENTS_CONF)"
+      fi
+      egress_env
+      client=${client:-$EGRESS_CLIENT.$name}
+      local token
+      IFS= read -r token || true
+      token=${token//[[:space:]]/}
+      [[ $token =~ ^[A-Za-z0-9_-]{16,}$ ]] || die "token must be read from stdin (URL-safe characters only)"
+      (umask 077 && printf 'CLIENT=%s\nTOKEN=%s\n' "$client" "$token" >"$CRED_DIR/$name.tmp")
+      mv "$CRED_DIR/$name.tmp" "$CRED_DIR/$name"
+      CLIENT=$client TOKEN=$token
+      local status
+      status=$(auth_status)
+      if [[ $status == 407 ]]; then
+        echo "warning: proxy rejected the credentials for $client (407)" >&2
+      elif [[ $status == 000 ]]; then
+        echo "warning: egress proxy not reachable at $EGRESS_PROXY_HOST:$EGRESS_PROXY_PORT" >&2
+      fi
+      [[ $name == docker ]] && configure_docker
+      echo "stored credential '$name' (client $client)"
+      ;;
+    list)
+      need_root creds list
+      local f n ssh
+      printf '%-12s %-28s %-4s %s\n' NAME CLIENT SSH UPDATED
+      for f in "$CRED_DIR"/*; do
+        n=$(basename "$f")
+        [[ -f $f && $n != *.* ]] || continue
+        load_cred "$n" || continue
+        ssh=no
+        [[ -f $CRED_DIR/$n.ssh ]] && ssh=yes
+        printf '%-12s %-28s %-4s %s\n' "$n" "$CLIENT" "$ssh" "$(date -r "$f" '+%F %T')"
+      done
+      ;;
+    remove)
+      need_root creds remove "$@"
+      local name=${1:?usage: agentctl creds remove <name>}
+      valid_name "$name"
+      [[ $name == system ]] && die "cannot remove the system credential"
+      rm -f "$CRED_DIR/$name" "$CRED_DIR/$name.ssh"
+      echo "removed credential '$name'"
+      ;;
+    set-ssh-key)
+      need_root creds set-ssh-key "$@"
+      local name=${1:?usage: agentctl creds set-ssh-key <agent> < private-key}
+      valid_name "$name"
+      [[ $name == "$VSCODE" ]] || agent_command "$name" >/dev/null || die "unknown agent '$name' (see $AGENTS_CONF)"
+      local tmp=$CRED_DIR/$name.ssh.tmp
+      (umask 077 && cat >"$tmp")
+      if ! grep -q -- '-----BEGIN OPENSSH PRIVATE KEY-----' "$tmp" || ! ssh-keygen -y -f "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        die "stdin must be an unencrypted OpenSSH private key"
+      fi
+      mv "$tmp" "$CRED_DIR/$name.ssh"
+      echo "stored ssh key for '$name' ($(ssh-keygen -l -f "$CRED_DIR/$name.ssh" | awk '{print $2}'))"
+      ;;
+    *) die "usage: agentctl creds set|set-ssh-key|list|remove" ;;
+  esac
+}
+
+configure_docker() {
+  local home=/home/$AGENT_USER url
+  url=$(proxy_url)
+  install -d -o "$AGENT_USER" -g "$AGENT_USER" -m 700 "$home/.config" "$home/.config/docker"
+  jq -n --arg p "$url" --arg n "$NO_PROXY_LIST" '{proxies: {"http-proxy": $p, "https-proxy": $p, "no-proxy": $n}}' \
+    >"$home/.config/docker/daemon.json"
+  chown "$AGENT_USER:$AGENT_USER" "$home/.config/docker/daemon.json"
+  chmod 600 "$home/.config/docker/daemon.json"
+  as_agent systemctl --user restart docker.service || echo "warning: could not restart rootless docker" >&2
+}
+
+# Per-run directory on tmpfs, owned by the agent user.
+runtime_dir() {
+  local base
+  base=/run/user/$(agent_uid)/abox
+  install -d -o "$AGENT_USER" -g "$AGENT_USER" -m 700 "$base" "$base/$1" "$base/$1/docker" "$base/$1/ssh"
+  echo "$base/$1"
+}
+
+# Per-agent Docker client config: containers started by an agent use that agent's proxy identity.
+docker_client_config() {
+  local dir=$1/docker url=$2
+  jq -n --arg p "$url" --arg n "$NO_PROXY_LIST" \
+    '{proxies: {default: {httpProxy: $p, httpsProxy: $p, noProxy: $n}}}' >"$dir/config.json"
+  chown "$AGENT_USER:$AGENT_USER" "$dir/config.json"
+  chmod 600 "$dir/config.json"
+  echo "$dir"
+}
+
+# Prints "<host> <broker-port>" for each GIT_HOSTS entry ("host" or "host=port").
+git_hosts() {
+  local entry host port
+  for entry in ${GIT_HOSTS:-}; do
+    host=${entry%%=*} port=$EGRESS_GIT_PORT
+    [[ $entry == *=* ]] && port=${entry#*=}
+    [[ $host =~ ^[A-Za-z0-9.-]+$ && $port =~ ^[0-9]{1,5}$ ]] || die "invalid GitHosts entry: $entry"
+    printf '%s %s\n' "$host" "$port"
+  done
+}
+
+# SSH config that sends git traffic for GIT_HOSTS to the broker instance of each host with the agent's
+# key. All instances share one host key (pinned as BROKER_ALIAS). Prints its path, or nothing if the
+# agent has no SSH key.
+ssh_client_config() {
+  local agent=$1 dir=$2/ssh host port
+  [[ -f $CRED_DIR/$agent.ssh && -s $GIT_KNOWN_HOSTS ]] || return 0
+  install -m 600 -o "$AGENT_USER" -g "$AGENT_USER" "$CRED_DIR/$agent.ssh" "$dir/id_git"
+  {
+    while read -r host port; do
+      printf 'Host %s\n  HostName %s\n  Port %s\n  User git\n' "$host" "$EGRESS_PROXY_HOST" "$port"
+      printf '  IdentityFile %s/id_git\n  IdentitiesOnly yes\n' "$dir"
+      printf '  HostKeyAlias %s\n  UserKnownHostsFile %s\n  GlobalKnownHostsFile /dev/null\n' "$BROKER_ALIAS" "$GIT_KNOWN_HOSTS"
+      printf '  StrictHostKeyChecking yes\n  ForwardAgent no\n\n'
+    done < <(git_hosts)
+  } >"$dir/config"
+  chown "$AGENT_USER:$AGENT_USER" "$dir/config"
+  chmod 600 "$dir/config"
+  echo "$dir/config"
+}
+
+# Fills AGENT_ENV with the egress, CA, Docker and git settings of an identity and prepares its
+# runtime directory. Requires load_cred and egress_env.
+agent_env() {
+  local agent=$1 uid url rt docker_cfg ssh_cfg
+  uid=$(agent_uid)
+  url=$(proxy_url)
+  rt=$(runtime_dir "$agent")
+  docker_cfg=$(docker_client_config "$rt" "$url")
+  ssh_cfg=$(ssh_client_config "$agent" "$rt")
+  AGENT_ENV=(
+    XDG_RUNTIME_DIR="/run/user/$uid"
+    HTTP_PROXY="$url" HTTPS_PROXY="$url" http_proxy="$url" https_proxy="$url"
+    NO_PROXY="$NO_PROXY_LIST" no_proxy="$NO_PROXY_LIST"
+    NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS="$CA_BUNDLE"
+    SSL_CERT_FILE="$CA_BUNDLE" REQUESTS_CA_BUNDLE="$CA_BUNDLE" CURL_CA_BUNDLE="$CA_BUNDLE"
+    GH_TELEMETRY=false DO_NOT_TRACK=true
+    DOCKER_HOST="unix:///run/user/$uid/docker.sock" DOCKER_CONFIG="$docker_cfg"
+    ABOX_AGENT="$agent" ABOX_CLIENT="$CLIENT"
+  )
+  [[ -n $ssh_cfg ]] && AGENT_ENV+=(GIT_SSH_COMMAND="ssh -F $ssh_cfg")
+  return 0
+}
+
+cmd_run() {
+  need_root run "$@"
+  local workdir=/workspace
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --workdir) workdir=${2:?--workdir needs a value}; shift 2 ;;
+      --) shift; break ;;
+      -*) die "unknown option $1" ;;
+      *) break ;;
+    esac
+  done
+  local agent=${1:?usage: agentctl run [--workdir DIR] <agent> [-- ARGS]}
+  shift
+  [[ ${1:-} == -- ]] && shift
+  valid_name "$agent"
+  local cmdline
+  cmdline=$(agent_command "$agent") || die "agent '$agent' is not available in this box (agentctl list)"
+  local -a cmd
+  read -ra cmd <<<"$cmdline"
+  load_cred "$agent" || die "no credential for '$agent' (host: just creds, or: agentctl creds set $agent < token)"
+  egress_env
+  [[ -d $workdir ]] || workdir=/home/$AGENT_USER
+
+  local -a env=(
+    HOME="/home/$AGENT_USER" USER="$AGENT_USER" LOGNAME="$AGENT_USER" SHELL=/bin/bash
+    PATH=/usr/local/bin:/usr/bin:/bin
+    TERM="${TERM:-xterm-256color}" LANG="${LANG:-C.UTF-8}"
+  )
+  agent_env "$agent"
+  env+=("${AGENT_ENV[@]}")
+  [[ -n ${COLORTERM:-} ]] && env+=(COLORTERM="$COLORTERM")
+  [[ -n ${TZ:-} ]] && env+=(TZ="$TZ")
+
+  # A shell agent with arguments runs them as a command in a login shell.
+  if [[ ${cmd[0]} == bash && $# -gt 0 ]]; then
+    cmd=(bash -lc 'exec "$@"' bash)
+  fi
+  exec runuser -u "$AGENT_USER" -- env -i "${env[@]}" \
+    /bin/bash -c 'cd -- "$1" || exit 1; shift; exec "$@"' agentctl "$workdir" "${cmd[@]}" "$@"
+}
+
+cmd_check() {
+  need_root check "$@"
+  egress_env
+  local -a names=("$@") rc=0 name status
+  if [[ ${#names[@]} -eq 0 ]]; then
+    names=(system docker)
+    mapfile -t -O 2 names < <(agent_names)
+    [[ -f $CRED_DIR/$VSCODE ]] && names+=("$VSCODE")
+  fi
+  for name in "${names[@]}"; do
+    if ! load_cred "$name"; then
+      printf '%-12s %s\n' "$name" "missing"
+      rc=1
+      continue
+    fi
+    status=$(auth_status)
+    case $status in
+      407) printf '%-12s %s' "$name" "REJECTED ($CLIENT)"; rc=1 ;;
+      000) printf '%-12s %s' "$name" "proxy unreachable"; rc=1 ;;
+      *) printf '%-12s %s' "$name" "ok ($CLIENT)" ;;
+    esac
+    if [[ -f $CRED_DIR/$name.ssh ]]; then
+      local cfg out host port
+      cfg=$(ssh_client_config "$name" "$(runtime_dir "$name")")
+      while read -r host port; do
+        out=$(runuser -u "$AGENT_USER" -- ssh -F "$cfg" -o BatchMode=yes -o ConnectTimeout=10 -T "$host" </dev/null 2>&1 || true)
+        if [[ $out == *"authenticated as $CLIENT"* ]]; then
+          printf ', git %s ok' "$host"
+        else
+          printf ', git %s FAILED (%s)' "$host" "$(tail -n1 <<<"$out")"
+          rc=1
+        fi
+      done < <(git_hosts)
+    fi
+    echo
+  done
+  return $rc
+}
+
+cmd_git_hostkey() {
+  need_root git-hostkey
+  local type key rest
+  read -r type key rest || true
+  [[ $type =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa)$ && $key =~ ^[A-Za-z0-9+/]+=*$ ]] \
+    || die "stdin must be the broker's public host key (e.g. ssh_host_ed25519_key.pub)"
+  printf '%s %s %s\n' "$BROKER_ALIAS" "$type" "$key" >"$GIT_KNOWN_HOSTS"
+  chmod 644 "$GIT_KNOWN_HOSTS"
+  echo "pinned git broker host key ($type)"
+}
+
+cmd_vscode_authorize() {
+  need_root vscode-authorize
+  local key
+  key=$(head -n1)
+  [[ $key =~ ^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa)\ [A-Za-z0-9+/]+=*( .*)?$ ]] \
+    || die "stdin must be an OpenSSH public key"
+  install -d -m 755 "$(dirname "$VSCODE_AUTHORIZED_KEYS")"
+  # Root-owned, so that the agent cannot add keys. No agent/X11 forwarding, only local port forwarding.
+  printf 'restrict,pty,port-forwarding %s\n' "$(awk '{print $1, $2}' <<<"$key") abox-vscode" >"$VSCODE_AUTHORIZED_KEYS"
+  chmod 644 "$VSCODE_AUTHORIZED_KEYS"
+  echo "authorized VS Code key for user $AGENT_USER"
+}
+
+# Environment for VS Code Remote-SSH: ~/.vscode-server/server-env-setup (sourced by VS Code before the
+# server starts) and /etc/profile.d (ssh login shells) read it from the tmpfs runtime directory.
+# Runs at boot via abox-vscode-env.service.
+cmd_vscode_env() {
+  need_root vscode-env "$@"
+  local quiet=false
+  [[ ${1:-} == --quiet ]] && quiet=true
+  if ! load_cred "$VSCODE"; then
+    $quiet && return 0
+    die "no credential for '$VSCODE' (host: just vscode-setup)"
+  fi
+  egress_env
+  agent_env "$VSCODE"
+  local rt envfile line home=/home/$AGENT_USER
+  rt=$(runtime_dir "$VSCODE")
+  envfile=$rt/env
+  {
+    echo "# Generated by agentctl vscode-env - do not edit"
+    for line in "${AGENT_ENV[@]}"; do
+      printf 'export %s=%q\n' "${line%%=*}" "${line#*=}"
+    done
+  } >"$envfile"
+  chown "$AGENT_USER:$AGENT_USER" "$envfile"
+  chmod 600 "$envfile"
+
+  install -d -o "$AGENT_USER" -g "$AGENT_USER" -m 700 "$home/.vscode-server"
+  cat >"$home/.vscode-server/server-env-setup" <<EOF
+# Managed by agentctl vscode-env. Proxy, CA and git settings of the '$VSCODE' identity.
+if [ -r "$envfile" ]; then
+  . "$envfile"
+else
+  echo "abox: $envfile missing - run 'agentctl vscode-env' as admin" >&2
+fi
+EOF
+  chown "$AGENT_USER:$AGENT_USER" "$home/.vscode-server/server-env-setup"
+  chmod 644 "$home/.vscode-server/server-env-setup"
+  # VM-specific remote settings (do not expose guest ports on the host automatically).
+  local machine=$home/.vscode-server/data/Machine
+  if [[ ! -f $machine/settings.json ]]; then
+    install -d -o "$AGENT_USER" -g "$AGENT_USER" -m 700 "$home/.vscode-server/data" "$machine"
+    printf '{\n  "remote.autoForwardPorts": false\n}\n' >"$machine/settings.json"
+    chown "$AGENT_USER:$AGENT_USER" "$machine/settings.json"
+  fi
+  $quiet || echo "VS Code environment ready (client $CLIENT, $envfile)"
+}
+
+cmd_update() {
+  need_root update
+  egress_env
+  load_cred system || die "system credential missing"
+  local url name
+  local -a packages=()
+  while read -r name; do
+    [[ -n ${NPM_PACKAGE[$name]:-} ]] && packages+=("${NPM_PACKAGE[$name]}@latest")
+  done < <(agent_names)
+  if [[ ${#packages[@]} -eq 0 ]]; then
+    echo "no agent CLIs to install"
+    return 0
+  fi
+  url=$(proxy_url)
+  HTTPS_PROXY=$url HTTP_PROXY=$url https_proxy=$url http_proxy=$url NO_PROXY=$NO_PROXY_LIST \
+    NODE_EXTRA_CA_CERTS=$CA_BUNDLE npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false \
+    npm install -g --allow-scripts="$NPM_ALLOW_SCRIPTS" "${packages[@]}"
+  rm -rf /root/.npm
+}
+
+cmd_tools() {
+  need_root tools
+  egress_env
+  load_cred system || die "system credential missing"
+  local url arch latest installed tmp
+  url=$(proxy_url)
+  arch=$(dpkg --print-architecture)
+  export DEBIAN_FRONTEND=noninteractive
+  pcurl() {
+    curl -fsSL --retry 2 --noproxy '' --proxy "$url" --cacert "$CA_BUNDLE" "$@"
+  }
+
+  install -d -m 755 /etc/apt/keyrings
+  if [[ ! -s $GH_KEYRING ]]; then
+    pcurl -o "$GH_KEYRING.tmp" "$GH_KEY_URL"
+    chmod 644 "$GH_KEYRING.tmp" && mv "$GH_KEYRING.tmp" "$GH_KEYRING"
+  fi
+  echo "deb [arch=$arch signed-by=$GH_KEYRING] $GH_REPO_URL stable main" >/etc/apt/sources.list.d/github-cli.list
+  apt-get update -q
+  apt-get install -y -q --no-install-recommends "${TOOL_PACKAGES[@]}"
+
+  # draw.io: newest release (redirect of /latest to /tag/v<version>), only if it differs from the installed one.
+  latest=$(pcurl -o /dev/null -w '%{url_effective}' "$DRAWIO_RELEASES/latest" | sed -n 's#.*/tag/v\([0-9][0-9.]*\)$#\1#p')
+  [[ -n $latest ]] || die "draw.io: cannot determine the newest release"
+  installed=$(dpkg-query -W -f '${Version}' drawio 2>/dev/null || true)
+  if [[ $installed == "$latest" ]]; then
+    echo "draw.io $installed is up to date"
+  else
+    tmp=$(mktemp -d)
+    pcurl -o "$tmp/drawio.deb" "$DRAWIO_RELEASES/download/v$latest/drawio-$arch-$latest.deb"
+    chmod 755 "$tmp" && chmod 644 "$tmp/drawio.deb"
+    apt-get install -y -q --no-install-recommends "$tmp/drawio.deb"
+    rm -rf "$tmp"
+    echo "draw.io ${installed:-(none)} -> $latest"
+  fi
+  cat >/usr/local/bin/drawio-export <<'EOF'
+#!/bin/sh
+# Headless draw.io export, e.g. drawio-export -f png -o out.png in.drawio  (-f png|svg|pdf|jpg, -s scale,
+# -b border, -t transparent, -a all pages; see drawio --help). Runs in a temporary X server (Xvfb).
+exec xvfb-run -a drawio --no-sandbox --disable-gpu --disable-dev-shm-usage --export "$@"
+EOF
+  chmod 755 /usr/local/bin/drawio-export
+  printf '%s\n' "gh $(gh --version | sed -n '1s/^gh version \([^ ]*\).*/\1/p')" \
+    "rsvg-convert $(rsvg-convert --version | awk '{print $NF}')" "drawio $latest (drawio-export)"
+}
+
+cmd_status() {
+  need_root status
+  echo "== firewall (table inet abox)"
+  nft list chain inet abox output 2>/dev/null | sed -n '/policy/,/}/p' || echo "NOT ACTIVE"
+  echo
+  echo "== credentials"
+  cmd_creds list
+  echo
+  echo "== rootless docker ($AGENT_USER)"
+  as_agent systemctl --user is-active docker.service || true
+}
+
+# Skill directories (absolute) of the agents of this box that have one.
+skill_link_dirs() {
+  local name
+  while read -r name; do
+    [[ -n ${SKILL_DIR[$name]:-} ]] && printf '%s %s\n' "$name" "/home/$AGENT_USER/${SKILL_DIR[$name]}"
+  done < <(agent_names)
+  return 0
+}
+
+installed_skills() {
+  local d
+  [[ -d $SKILLS_ROOT ]] || return 0
+  for d in "$SKILLS_ROOT"/*/; do
+    [[ -d $d ]] && basename "$d"
+  done
+  return 0
+}
+
+# Links the installed skills into the skill directory of each box agent and removes links of skills that are
+# no longer installed. Runs as the agent user: the directories are under its control (no root writes there).
+# Only symlinks into SKILLS_ROOT are touched; the agent's own skills stay.
+link_skills() {
+  local agent dir
+  local -a names
+  mapfile -t names < <(installed_skills)
+  while read -r agent dir; do
+    runuser -u "$AGENT_USER" -- env -i HOME="/home/$AGENT_USER" PATH=/usr/bin:/bin \
+      bash -s -- "$dir" "$SKILLS_ROOT" "$agent" ${names[@]+"${names[@]}"} <<'EOF'
+set -euo pipefail
+dir=$1 root=$2 agent=$3
+shift 3
+mkdir -p -- "$dir"
+want=" $* "
+for entry in "$dir"/*; do
+  [[ -L $entry ]] || continue
+  target=$(readlink -- "$entry")
+  [[ $target == "$root"/* ]] || continue
+  name=${entry##*/}
+  [[ $want == *" $name "* && $target == "$root/$name" ]] || rm -f -- "$entry"
+done
+for name in "$@"; do
+  entry=$dir/$name
+  if [[ -L $entry && $(readlink -- "$entry") == "$root/$name" ]]; then
+    continue
+  elif [[ -e $entry || -L $entry ]]; then
+    echo "warning: $entry exists and is not managed by abox; box skill '$name' is not linked for $agent" >&2
+  else
+    ln -s -- "$root/$name" "$entry"
+  fi
+done
+EOF
+  done < <(skill_link_dirs)
+}
+
+# Checks and extracts the skills tar (from box/skills.py pack): only directories and regular files below
+# <name>/ with a valid skill name and a SKILL.md, no links, no absolute paths or "..".
+extract_skills() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys, tarfile
+from pathlib import PurePosixPath
+
+src, dest = sys.argv[1], sys.argv[2]
+name_re = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+try:
+    tar = tarfile.open(src, mode="r:")
+    members = tar.getmembers()
+except tarfile.TarError as e:
+    sys.exit(f"not a tar archive: {e}")
+with tar:
+    tops, skill_md = set(), set()
+    for m in members:
+        parts = PurePosixPath(m.name).parts
+        if m.name.startswith("/") or not parts or ".." in parts or not (m.isfile() or m.isdir()):
+            sys.exit(f"invalid entry in skills archive: {m.name!r}")
+        if not name_re.match(parts[0]) or len(parts[0]) > 64:
+            sys.exit(f"invalid skill name in skills archive: {parts[0]!r}")
+        tops.add(parts[0])
+        if len(parts) == 2 and parts[1] == "SKILL.md" and m.isfile():
+            skill_md.add(parts[0])
+    missing = sorted(tops - skill_md)
+    if missing:
+        sys.exit(f"skills without SKILL.md: {' '.join(missing)}")
+    tar.extractall(dest, filter="data")
+PY
+}
+
+cmd_skills() {
+  local sub=${1:-}
+  shift || true
+  case $sub in
+    hash)
+      # Readable without root: the agent may know which skills it has.
+      [[ -f $SKILLS_HASH ]] && cat "$SKILLS_HASH"
+      return 0
+      ;;
+    sync)
+      need_root skills sync "$@"
+      local tmp size hash
+      install -d -m 755 /opt/abox
+      tmp=$(mktemp -d /opt/abox/.skills-sync.XXXXXX)
+      SKILLS_TMP=$tmp
+      trap 'rm -rf "$SKILLS_TMP"' EXIT
+      head -c $((SKILLS_MAX_BYTES + 1)) >"$tmp/skills.tar"
+      size=$(stat -c %s "$tmp/skills.tar")
+      ((size <= SKILLS_MAX_BYTES)) || die "skills archive larger than $((SKILLS_MAX_BYTES / 1024 / 1024)) MiB"
+      hash=$(sha256sum "$tmp/skills.tar" | cut -d' ' -f1)
+      install -d -m 755 "$tmp/new"
+      # An empty selection is a tar without entries (or no input at all).
+      if ((size > 0)); then
+        extract_skills "$tmp/skills.tar" "$tmp/new" || die "skills archive rejected"
+      fi
+      if [[ -z $(ls -A "$tmp/new") ]]; then
+        hash=""
+      else
+        chown -R root:root "$tmp/new"
+        find "$tmp/new" -type d -exec chmod 755 {} +
+        find "$tmp/new" -type f -perm /111 -exec chmod 755 {} +
+        find "$tmp/new" -type f ! -perm /111 -exec chmod 644 {} +
+        printf '%s\n' "$hash" >"$tmp/new/.abox-sha256"
+        chmod 644 "$tmp/new/.abox-sha256"
+      fi
+      if [[ -n $hash && -f $SKILLS_HASH && $(cat "$SKILLS_HASH") == "$hash" ]]; then
+        echo "skills unchanged"
+      else
+        rm -rf "$SKILLS_ROOT.old"
+        [[ -d $SKILLS_ROOT ]] && mv "$SKILLS_ROOT" "$SKILLS_ROOT.old"
+        if [[ -n $hash ]]; then
+          mv "$tmp/new" "$SKILLS_ROOT"
+          chmod 755 "$SKILLS_ROOT"
+        fi
+        rm -rf "$SKILLS_ROOT.old"
+      fi
+      link_skills
+      local names
+      names=$(installed_skills | paste -sd' ' -)
+      echo "skills: ${names:-(none)}"
+      ;;
+    list)
+      need_root skills list "$@"
+      local name agent dir entry rc=0 state
+      echo "hash: $(cmd_skills hash)"
+      [[ -n $(installed_skills) ]] || { echo "no skills installed"; return 0; }
+      printf '%-28s %-8s %s\n' SKILL AGENT LINK
+      while read -r name; do
+        while read -r agent dir; do
+          entry=$dir/$name
+          if [[ -L $entry && $(readlink -- "$entry") == "$SKILLS_ROOT/$name" ]]; then
+            state="ok (~/${SKILL_DIR[$agent]}/$name)"
+          elif [[ -e $entry || -L $entry ]]; then
+            state="NOT LINKED: ~/${SKILL_DIR[$agent]}/$name is the agent's own"
+            rc=1
+          else
+            state="MISSING (abox up)"
+            rc=1
+          fi
+          printf '%-28s %-8s %s\n' "$name" "$agent" "$state"
+        done < <(skill_link_dirs)
+      done < <(installed_skills)
+      return $rc
+      ;;
+    *) die "usage: agentctl skills sync|list|hash" ;;
+  esac
+}
+
+# "<agent> <absolute path>" of the instructions file of each agent of this box that has one.
+instructions_links() {
+  local name
+  while read -r name; do
+    [[ -n ${INSTRUCTIONS_FILE[$name]:-} ]] && printf '%s %s\n' "$name" "/home/$AGENT_USER/${INSTRUCTIONS_FILE[$name]}"
+  done < <(agent_names)
+  return 0
+}
+
+# Links (or unlinks, if none is installed) the instructions file for each box agent, as the agent user. An
+# existing file of the agent's own is never replaced.
+link_instructions() {
+  local agent path want=""
+  [[ -f $INSTRUCTIONS_PATH ]] && want=$INSTRUCTIONS_PATH
+  while read -r agent path; do
+    runuser -u "$AGENT_USER" -- env -i HOME="/home/$AGENT_USER" PATH=/usr/bin:/bin \
+      bash -s -- "$path" "$INSTRUCTIONS_PATH" "$want" "$agent" <<'EOF'
+set -euo pipefail
+path=$1 ours=$2 want=$3 agent=$4
+if [[ -L $path && $(readlink -- "$path") == "$ours" ]]; then
+  [[ -n $want ]] || rm -f -- "$path"
+  exit 0
+fi
+[[ -n $want ]] || exit 0
+if [[ -e $path || -L $path ]]; then
+  echo "warning: $path exists and is not managed by abox; box instructions are not linked for $agent" >&2
+  echo "         (move its content to instructions/ in the abox repository, remove it, then abox up)" >&2
+  exit 0
+fi
+mkdir -p -- "$(dirname -- "$path")"
+ln -s -- "$ours" "$path"
+EOF
+  done < <(instructions_links)
+}
+
+cmd_instructions() {
+  local sub=${1:-}
+  shift || true
+  case $sub in
+    hash)
+      [[ -f $INSTRUCTIONS_HASH ]] && cat "$INSTRUCTIONS_HASH"
+      return 0
+      ;;
+    sync)
+      need_root instructions sync "$@"
+      local tmp size hash
+      install -d -m 755 /opt/abox
+      tmp=$(mktemp -d /opt/abox/.instructions-sync.XXXXXX)
+      INSTRUCTIONS_TMP=$tmp
+      trap 'rm -rf "$INSTRUCTIONS_TMP"' EXIT
+      head -c $((INSTRUCTIONS_MAX_BYTES + 1)) >"$tmp/AGENTS.md"
+      size=$(stat -c %s "$tmp/AGENTS.md")
+      ((size <= INSTRUCTIONS_MAX_BYTES)) || die "instructions larger than $((INSTRUCTIONS_MAX_BYTES / 1024)) KiB"
+      if ((size == 0)); then
+        rm -rf "$INSTRUCTIONS_ROOT"
+        link_instructions
+        echo "instructions: (none)"
+        return 0
+      fi
+      python3 -c 'import sys; d = open(sys.argv[1], "rb").read(); d.decode("utf-8"); sys.exit(b"\0" in d)' \
+        "$tmp/AGENTS.md" 2>/dev/null || die "instructions must be UTF-8 text"
+      hash=$(sha256sum "$tmp/AGENTS.md" | cut -d' ' -f1)
+      if [[ -f $INSTRUCTIONS_HASH && $(cat "$INSTRUCTIONS_HASH") == "$hash" ]]; then
+        echo "instructions unchanged"
+      else
+        install -d -m 755 -o root -g root "$INSTRUCTIONS_ROOT"
+        install -m 644 -o root -g root "$tmp/AGENTS.md" "$INSTRUCTIONS_PATH.tmp"
+        mv "$INSTRUCTIONS_PATH.tmp" "$INSTRUCTIONS_PATH"
+        printf '%s\n' "$hash" >"$INSTRUCTIONS_HASH"
+        chmod 644 "$INSTRUCTIONS_HASH"
+      fi
+      link_instructions
+      echo "instructions: $(grep -o 'from .* (abox repository)' "$INSTRUCTIONS_PATH" | head -n1 | sed 's/^from //; s/ (abox repository)$//')"
+      ;;
+    list)
+      need_root instructions list "$@"
+      local agent path rc=0 state override
+      echo "hash: $(cmd_instructions hash)"
+      [[ -f $INSTRUCTIONS_PATH ]] || { echo "no instructions installed"; return 0; }
+      printf '%-8s %s\n' AGENT LINK
+      while read -r agent path; do
+        if [[ -L $path && $(readlink -- "$path") == "$INSTRUCTIONS_PATH" ]]; then
+          state="ok (~/${INSTRUCTIONS_FILE[$agent]})"
+        elif [[ -e $path || -L $path ]]; then
+          state="NOT LINKED: ~/${INSTRUCTIONS_FILE[$agent]} is the agent's own"
+          rc=1
+        else
+          state="MISSING (abox up)"
+          rc=1
+        fi
+        override=${INSTRUCTIONS_OVERRIDE[$agent]:-}
+        if [[ -n $override && ( -e /home/$AGENT_USER/$override || -L /home/$AGENT_USER/$override ) ]]; then
+          state+=", OVERRIDDEN by ~/$override"
+          rc=1
+        fi
+        printf '%-8s %s\n' "$agent" "$state"
+      done < <(instructions_links)
+      return $rc
+      ;;
+    *) die "usage: agentctl instructions sync|list|hash" ;;
+  esac
+}
+
+# Links (or unlinks, if none is installed) the MCP configuration of an agent. A file that is not ours is never
+# replaced. Paths in the agent's home are handled as the agent user (no root writes into a user-owned tree).
+link_mcp() {
+  local agent=$1 path want=""
+  path=${MCP_FILE[$agent]:-}
+  [[ -n $path ]] || return 0
+  [[ -f $MCP_PATH ]] && want=$MCP_PATH
+  local -a runner=()
+  [[ $path == /home/$AGENT_USER/* ]] && runner=(runuser -u "$AGENT_USER" -- env -i HOME="/home/$AGENT_USER" PATH=/usr/bin:/bin)
+  "${runner[@]}" bash -s -- "$path" "$MCP_PATH" "$want" "$agent" <<'EOF'
+set -euo pipefail
+path=$1 ours=$2 want=$3 agent=$4
+if [[ -L $path && $(readlink -- "$path") == "$ours" ]]; then
+  [[ -n $want ]] || rm -f -- "$path"
+  exit 0
+fi
+[[ -n $want ]] || exit 0
+if [[ -e $path || -L $path ]]; then
+  echo "warning: $path exists and is not managed by abox; box MCP servers are not linked for $agent" >&2
+  echo "         (add its servers to mcp/ in the abox repository, remove the file, then abox up)" >&2
+  exit 0
+fi
+mkdir -p -- "$(dirname -- "$path")"
+ln -s -- "$ours" "$path"
+EOF
+}
+
+# Server names of the installed MCP configuration.
+mcp_servers() {
+  python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1], encoding="utf-8"))["mcpServers"]))' "$MCP_PATH"
+}
+
+cmd_mcp() {
+  local sub=${1:-}
+  shift || true
+  case $sub in
+    hash)
+      [[ -f $MCP_HASH ]] && cat "$MCP_HASH"
+      return 0
+      ;;
+    sync)
+      need_root mcp sync "$@"
+      local agent=${1:-} tmp size hash old
+      [[ -n $agent ]] || die "usage: agentctl mcp sync <agent> < mcp.json"
+      [[ -n ${MCP_FILE[$agent]:-} ]] || die "agent '$agent' has no MCP configuration"
+      agent_allowed "$agent" || die "agent '$agent' is not the agent of this box"
+      install -d -m 755 /opt/abox
+      tmp=$(mktemp -d /opt/abox/.mcp-sync.XXXXXX)
+      MCP_TMP=$tmp
+      trap 'rm -rf "$MCP_TMP"' EXIT
+      head -c $((MCP_MAX_BYTES + 1)) >"$tmp/mcp.json"
+      size=$(stat -c %s "$tmp/mcp.json")
+      ((size <= MCP_MAX_BYTES)) || die "MCP configuration larger than $((MCP_MAX_BYTES / 1024)) KiB"
+      old=$(cat "$MCP_AGENT" 2>/dev/null || true)
+      if ((size == 0)); then
+        rm -rf "$MCP_ROOT"
+        [[ -n $old && $old != "$agent" ]] && link_mcp "$old"
+        link_mcp "$agent"
+        echo "mcp: (none)"
+        return 0
+      fi
+      python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(not isinstance(d.get("mcpServers"), dict))' \
+        "$tmp/mcp.json" 2>/dev/null || die "MCP configuration must be JSON with an mcpServers object"
+      hash=$(sha256sum "$tmp/mcp.json" | cut -d' ' -f1)
+      # Another agent before (other file format): remove its link first.
+      if [[ -n $old && $old != "$agent" ]]; then
+        rm -f "$MCP_PATH"
+        link_mcp "$old"
+      fi
+      if [[ -f $MCP_HASH && $(cat "$MCP_HASH") == "$hash" && $old == "$agent" ]]; then
+        echo "mcp unchanged"
+      else
+        install -d -m 755 -o root -g root "$MCP_ROOT"
+        install -m 644 -o root -g root "$tmp/mcp.json" "$MCP_PATH.tmp"
+        mv "$MCP_PATH.tmp" "$MCP_PATH"
+        printf '%s\n' "$agent" >"$MCP_AGENT"
+        printf '%s\n' "$hash" >"$MCP_HASH"
+        chmod 644 "$MCP_AGENT" "$MCP_HASH"
+      fi
+      link_mcp "$agent"
+      echo "mcp ($agent): $(mcp_servers)"
+      ;;
+    list)
+      need_root mcp list "$@"
+      local agent path
+      echo "hash: $(cmd_mcp hash)"
+      [[ -f $MCP_PATH ]] || { echo "no MCP servers installed"; return 0; }
+      agent=$(cat "$MCP_AGENT" 2>/dev/null || true)
+      path=${MCP_FILE[$agent]:-}
+      [[ -n $path ]] || { echo "MCP configuration without a known agent ($MCP_AGENT)"; return 1; }
+      echo "servers: $(mcp_servers)"
+      if [[ -L $path && $(readlink -- "$path") == "$MCP_PATH" ]]; then
+        printf '%-8s ok (%s)\n' "$agent" "$path"
+      elif [[ -e $path || -L $path ]]; then
+        printf '%-8s NOT LINKED: %s is not managed by abox\n' "$agent" "$path"
+        return 1
+      else
+        printf '%-8s MISSING (abox up)\n' "$agent"
+        return 1
+      fi
+      ;;
+    *) die "usage: agentctl mcp sync <agent>|list|hash" ;;
+  esac
+}
+
+case ${1:-} in
+  list) shift; cmd_list "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  creds) shift; cmd_creds "$@" ;;
+  check) shift; cmd_check "$@" ;;
+  update) shift; cmd_update "$@" ;;
+  tools) shift; cmd_tools "$@" ;;
+  git-hostkey) shift; cmd_git_hostkey "$@" ;;
+  vscode-authorize) shift; cmd_vscode_authorize "$@" ;;
+  vscode-env) shift; cmd_vscode_env "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  skills) shift; cmd_skills "$@" ;;
+  instructions) shift; cmd_instructions "$@" ;;
+  mcp) shift; cmd_mcp "$@" ;;
+  -h|--help|help|"") sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
+  *) die "unknown command '$1' (see agentctl help)" ;;
+esac

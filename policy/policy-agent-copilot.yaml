@@ -1,0 +1,27 @@
+# GitHub Copilot models: Copilot CLI (identities <box>.copilot, VS Code sessions of Copilot boxes) and pi with
+# the GitHub Copilot provider. Included by policy.yaml with the scope groups [abox-copilot, abox-pi]; the rules
+# have no own groups, the scope decides who gets them.
+# Telemetry is blocked globally in policy.yaml (deny-telemetry), before these rules.
+
+rules:
+  - name: github-device-login
+    description: GitHub OAuth device flow (login of the Copilot CLI and of pi's Copilot provider); no other github.com access.
+    match:
+      hosts: [github.com]
+      methods: [GET, POST]
+      paths: ["/login/device", "/login/device/**", "/login/oauth/access_token"]
+    action: allow
+
+  - name: copilot-token
+    description: Exchange of the GitHub token for a Copilot token, Copilot entitlement and the signed-in user.
+    match:
+      hosts: [api.github.com]
+      methods: [GET, HEAD]
+      paths: ["/copilot_internal/**", "/user"]
+    action: allow
+
+  - name: copilot-api
+    description: Copilot model API (api., api.business., api.individual. …) and the hosted GitHub MCP server (/mcp).
+    match:
+      hosts: ["*.githubcopilot.com"]
+    action: allow

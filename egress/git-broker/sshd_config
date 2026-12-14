@@ -1,0 +1,33 @@
+# sshd for the git broker. Every key is mapped to a client identity by authorized-keys.py
+# and forced into git-broker.py ("restrict": no shell, no forwarding, no PTY).
+Port 2222
+ListenAddress 0.0.0.0
+HostKey /run/git-broker/ssh_host_ed25519_key
+PidFile /run/git-broker/sshd.pid
+
+AllowUsers git
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+AuthorizedKeysFile none
+AuthorizedKeysCommand /usr/local/lib/git-broker/authorized-keys.py %u %t %k
+AuthorizedKeysCommandUser nobody
+
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitTTY no
+PermitUserRC no
+GatewayPorts no
+DisableForwarding yes
+AcceptEnv GIT_PROTOCOL
+
+MaxAuthTries 3
+MaxSessions 4
+LoginGraceTime 20
+ClientAliveInterval 60
+LogLevel VERBOSE

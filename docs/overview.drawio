@@ -1,0 +1,304 @@
+<mxfile host="Electron">
+  <diagram name="abox v2" id="abox-overview-v2">
+    <mxGraphModel dx="1711" dy="1628" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="0" pageScale="1" pageWidth="1654" pageHeight="1169" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" parent="1" style="text;html=1;fontSize=18;fontStyle=1;align=left;" value="abox – overview" vertex="1">
+          <mxGeometry height="30" width="900" y="-40" as="geometry" />
+        </mxCell>
+        <mxCell id="host" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=16;align=center;spacing=6;fillColor=#ffffff;strokeColor=#666666;fontSize=16;verticalAlign=top;" value="&lt;b&gt;Host (macOS)&lt;/b&gt;" vertex="1">
+          <mxGeometry height="1095" width="1370" as="geometry" />
+        </mxCell>
+        <mxCell id="vm" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;align=left;spacing=6;fillColor=#dae8fc;strokeColor=#6c8ebf;verticalAlign=top;" value="&lt;b&gt;Box: Lima VM (Debian 13), one per box&lt;/b&gt;&lt;br&gt;host from the VM: 192.168.5.2" vertex="1">
+          <mxGeometry height="780" width="710" x="20" y="40" as="geometry" />
+        </mxCell>
+        <mxCell id="fw" parent="vm" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#f8cecc;strokeColor=#b85450;horizontal=0;" value="nftables: only :8888 + brokers" vertex="1">
+          <mxGeometry height="705" width="45" x="650" y="60" as="geometry" />
+        </mxCell>
+        <mxCell id="root" parent="vm" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;align=left;spacing=6;fillColor=#fff2cc;strokeColor=#d6b656;verticalAlign=top;" value="&lt;b&gt;root (sudo)&lt;/b&gt;" vertex="1">
+          <mxGeometry height="265" width="620" x="15" y="60" as="geometry" />
+        </mxCell>
+        <mxCell id="creds" parent="root" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;verticalAlign=top;" value="&lt;b&gt;/etc/abox/credentials/ (0600)&lt;/b&gt;&lt;br&gt;token + SSH key per identity" vertex="1">
+          <mxGeometry height="135" width="290" x="15" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="knownhosts" parent="root" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;/etc/abox/git_known_hosts&lt;/b&gt;&lt;br&gt;broker host key (pinned)" vertex="1">
+          <mxGeometry height="50" width="285" x="320" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="apt" parent="root" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;apt, agent updates&lt;/b&gt;&lt;br&gt;&amp;lt;box&amp;gt;.system" vertex="1">
+          <mxGeometry height="70" width="285" x="320" y="95" as="geometry" />
+        </mxCell>
+                <mxCell id="optabox" parent="root" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;verticalAlign=top;" value="&lt;b&gt;/opt/abox/ (read-only)&lt;/b&gt;&lt;br&gt;skills, instructions, mcp.json" vertex="1">
+          <mxGeometry height="75" width="285" x="320" y="175" as="geometry" />
+        </mxCell>
+<mxCell id="agent" parent="vm" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;align=left;spacing=6;fillColor=#d5e8d4;strokeColor=#82b366;verticalAlign=top;" value="&lt;b&gt;user agent (host UID, no sudo)&lt;/b&gt;" vertex="1">
+          <mxGeometry height="335" width="620" x="15" y="355" as="geometry" />
+        </mxCell>
+        <mxCell id="a_cli" parent="agent" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;agent&lt;/b&gt;&lt;br&gt;claude | copilot | pi&lt;br&gt;&amp;lt;box&amp;gt;.&amp;lt;agent&amp;gt;" vertex="1">
+          <mxGeometry height="60" width="180" x="15" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="a_shell" parent="agent" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;shell&lt;/b&gt;&lt;br&gt;&amp;lt;box&amp;gt;.shell" vertex="1">
+          <mxGeometry height="50" width="180" x="15" y="100" as="geometry" />
+        </mxCell>
+        <mxCell id="a_vscode" parent="agent" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;VS Code Server&lt;/b&gt;&lt;br&gt;&amp;lt;box&amp;gt;.vscode" vertex="1">
+          <mxGeometry height="60" width="180" x="15" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="a_docker" parent="agent" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;rootless Docker&lt;/b&gt;&lt;br&gt;&amp;lt;box&amp;gt;.docker" vertex="1">
+          <mxGeometry height="55" width="180" x="15" y="230" as="geometry" />
+        </mxCell>
+        <mxCell id="rt" parent="agent" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;verticalAlign=top;" value="&lt;b&gt;/run/user/&amp;lt;uid&amp;gt;/abox/ (tmpfs)&lt;/b&gt;&lt;br&gt;agent SSH key, SSH config" vertex="1">
+          <mxGeometry height="120" width="395" x="210" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="env" parent="agent" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;agent environment&lt;/b&gt;&lt;br&gt;HTTPS_PROXY with token&lt;br&gt;GIT_SSH_COMMAND" vertex="1">
+          <mxGeometry height="60" width="395" x="210" y="160" as="geometry" />
+        </mxCell>
+        <mxCell id="limit" parent="agent" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;shape=note;size=12;fillColor=#fff9c4;strokeColor=#bfa000;" value="&lt;b&gt;Limit&lt;/b&gt;&lt;br&gt;all identities share one UID:&lt;br&gt;the VM is the boundary, one agent per box" vertex="1">
+          <mxGeometry height="95" width="395" x="210" y="230" as="geometry" />
+        </mxCell>
+        <mxCell id="ws" parent="vm" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="/workspace (virtiofs, only share)" vertex="1">
+          <mxGeometry height="35" width="300" x="15" y="720" as="geometry" />
+        </mxCell>
+        <mxCell id="vm_sshd" parent="vm" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="sshd: agent login by key only" vertex="1">
+          <mxGeometry height="35" width="305" x="330" y="720" as="geometry" />
+        </mxCell>
+        <mxCell id="hws" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;workspace&lt;/b&gt;&lt;br&gt;WORKSPACE in box.env" vertex="1">
+          <mxGeometry height="55" width="300" x="20" y="850" as="geometry" />
+        </mxCell>
+        <mxCell id="vscode" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;VS Code&lt;/b&gt;&lt;br&gt;Remote-SSH" vertex="1">
+          <mxGeometry height="55" width="190" x="335" y="850" as="geometry" />
+        </mxCell>
+        <mxCell id="cli" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;abox&lt;/b&gt;" vertex="1">
+          <mxGeometry height="55" width="190" x="540" y="850" as="geometry" />
+        </mxCell>
+        <mxCell id="secrets" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;verticalAlign=top;" value="&lt;b&gt;$ABOX_STATE/secrets/&lt;/b&gt;&lt;br&gt;box tokens and keys&lt;br&gt;egress CA, broker keys" vertex="1">
+          <mxGeometry height="160" width="350" x="20" y="920" as="geometry" />
+        </mxCell>
+        <mxCell id="policy" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;verticalAlign=top;" value="&lt;b&gt;policies (read-only)&lt;/b&gt;&lt;br&gt;tool, own and box rules&lt;br&gt;git policies, clients.yaml" vertex="1">
+          <mxGeometry height="85" width="345" x="385" y="920" as="geometry" />
+        </mxCell>
+        <mxCell id="pcreds" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;verticalAlign=top;" value="&lt;b&gt;$ABOX_STATE/credentials/&lt;/b&gt;&lt;br&gt;injected tokens and cookies" vertex="1">
+          <mxGeometry height="60" width="345" x="385" y="1015" as="geometry" />
+        </mxCell>
+        <mxCell id="logs" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;$ABOX_STATE/logs/&lt;/b&gt;&lt;br&gt;daily audit logs" vertex="1">
+          <mxGeometry height="70" width="220" x="760" y="900" as="geometry" />
+        </mxCell>
+                <mxCell id="boxcfg" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;verticalAlign=top;" value="&lt;b&gt;$ABOX_HOME&lt;/b&gt;&lt;br&gt;box.env, skills, instructions, MCP&lt;br&gt;→ /opt/abox/ in the VM" vertex="1">
+          <mxGeometry height="95" width="595" x="760" y="990" as="geometry" />
+        </mxCell>
+<mxCell id="ports" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;shape=note;size=12;fillColor=#fff9c4;strokeColor=#bfa000;" value="&lt;b&gt;ports&lt;/b&gt;&lt;br&gt;8888 proxy · 2222+ brokers&lt;br&gt;SSH_PORT box · 6274 MCP lab" vertex="1">
+          <mxGeometry height="80" width="360" x="995" y="900" as="geometry" />
+        </mxCell>
+        <mxCell id="engine" parent="host" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;align=left;spacing=6;fillColor=#f5f5f5;strokeColor=#666666;verticalAlign=top;" value="&lt;b&gt;Podman / Docker (Compose project abox)&lt;/b&gt;" vertex="1">
+          <mxGeometry height="840" width="440" x="790" y="40" as="geometry" />
+        </mxCell>
+        <mxCell id="proxy" parent="engine" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;align=center;spacing=6;fillColor=#e1d5e7;strokeColor=#9673a6;verticalAlign=top;" value="&lt;b&gt;egress-proxy&lt;/b&gt;&lt;br&gt;mitmproxy" vertex="1">
+          <mxGeometry height="280" width="410" x="15" y="35" as="geometry" />
+        </mxCell>
+        <mxCell id="p_listen" parent="proxy" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;127.0.0.1:8888&lt;/b&gt;" vertex="1">
+          <mxGeometry height="55" width="180" x="15" y="50" as="geometry" />
+        </mxCell>
+        <mxCell id="p_up" parent="proxy" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;upstream&lt;/b&gt;&lt;br&gt;proxy or direct" vertex="1">
+          <mxGeometry height="55" width="180" x="215" y="50" as="geometry" />
+        </mxCell>
+        <mxCell id="p_func" parent="proxy" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;verticalAlign=top;" value="&lt;b&gt;per request&lt;/b&gt;&lt;br&gt;• proxy auth: identity + token&lt;br&gt;• TLS interception&lt;br&gt;• policy, default deny&lt;br&gt;• MCP method and tool&lt;br&gt;• credential injection&lt;br&gt;• audit log" vertex="1">
+          <mxGeometry height="155" width="380" x="15" y="115" as="geometry" />
+        </mxCell>
+        <mxCell id="b0" parent="engine" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;align=center;spacing=6;fillColor=#e1d5e7;strokeColor=#9673a6;verticalAlign=top;" value="&lt;b&gt;git-broker-gitlab&lt;/b&gt;&lt;br&gt;127.0.0.1:2223" vertex="1">
+          <mxGeometry height="165" width="410" x="15" y="325" as="geometry" />
+        </mxCell>
+        <mxCell id="b0_sshd" parent="b0" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;sshd&lt;/b&gt;&lt;br&gt;shared host key" vertex="1">
+          <mxGeometry height="55" width="110" x="15" y="45" as="geometry" />
+        </mxCell>
+        <mxCell id="b0_ak" parent="b0" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;authorized-keys.py&lt;/b&gt;&lt;br&gt;key → identity" vertex="1">
+          <mxGeometry height="47" width="110" x="15" y="108" as="geometry" />
+        </mxCell>
+        <mxCell id="b0_py" parent="b0" style="rounded=0;whiteSpace=wrap;html=1;fontSize=9;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;git-broker.py&lt;/b&gt;&lt;br&gt;git policy" vertex="1">
+          <mxGeometry height="55" width="120" x="150" y="45" as="geometry" />
+        </mxCell>
+        <mxCell id="b0_ssh" parent="b0" style="rounded=0;whiteSpace=wrap;html=1;fontSize=9;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;ssh client&lt;/b&gt;&lt;br&gt;upstream key" vertex="1">
+          <mxGeometry height="55" width="105" x="295" y="45" as="geometry" />
+        </mxCell>
+        <mxCell id="b0_note" parent="b0" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="checks fetch/push per repo" vertex="1">
+          <mxGeometry height="47" width="250" x="150" y="108" as="geometry" />
+        </mxCell>
+        <mxCell id="b1" parent="engine" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;align=center;spacing=6;fillColor=#e1d5e7;strokeColor=#9673a6;verticalAlign=top;" value="&lt;b&gt;git-broker-github&lt;/b&gt;&lt;br&gt;127.0.0.1:2222" vertex="1">
+          <mxGeometry height="165" width="410" x="15" y="505" as="geometry" />
+        </mxCell>
+        <mxCell id="b1_sshd" parent="b1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;sshd&lt;/b&gt;&lt;br&gt;shared host key" vertex="1">
+          <mxGeometry height="55" width="110" x="15" y="45" as="geometry" />
+        </mxCell>
+        <mxCell id="b1_ak" parent="b1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;authorized-keys.py&lt;/b&gt;&lt;br&gt;key → identity" vertex="1">
+          <mxGeometry height="47" width="110" x="15" y="108" as="geometry" />
+        </mxCell>
+        <mxCell id="b1_py" parent="b1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=9;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;git-broker.py&lt;/b&gt;&lt;br&gt;git policy" vertex="1">
+          <mxGeometry height="55" width="120" x="150" y="45" as="geometry" />
+        </mxCell>
+        <mxCell id="b1_ssh" parent="b1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=9;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;ssh client&lt;/b&gt;&lt;br&gt;upstream key" vertex="1">
+          <mxGeometry height="55" width="105" x="295" y="45" as="geometry" />
+        </mxCell>
+        <mxCell id="b1_note" parent="b1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=left;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="checks fetch/push per repo" vertex="1">
+          <mxGeometry height="47" width="250" x="150" y="108" as="geometry" />
+        </mxCell>
+        <mxCell id="brokernote" parent="engine" style="rounded=0;whiteSpace=wrap;html=1;fontSize=9;align=center;spacing=6;strokeColor=none;fillColor=none;" value="one broker per line of brokers.conf · direct to the git server, not via mitmproxy" vertex="1">
+          <mxGeometry height="20" width="410" x="15" y="675" as="geometry" />
+        </mxCell>
+                <mxCell id="mcplab" parent="engine" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;align=center;spacing=6;fillColor=#e1d5e7;strokeColor=#9673a6;verticalAlign=top;dashed=1;" value="&lt;b&gt;MCP lab (optional)&lt;/b&gt;&lt;br&gt;derive MCP policies" vertex="1">
+          <mxGeometry height="120" width="410" x="15" y="705" as="geometry" />
+        </mxCell>
+        <mxCell id="lab_ui" parent="mcplab" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;mcp-inspector-ui&lt;/b&gt;&lt;br&gt;127.0.0.1:6274" vertex="1">
+          <mxGeometry height="60" width="180" x="15" y="45" as="geometry" />
+        </mxCell>
+        <mxCell id="lab_insp" parent="mcplab" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;mcp-inspector&lt;/b&gt;&lt;br&gt;mcp-lab.inspector" vertex="1">
+          <mxGeometry height="60" width="180" x="215" y="45" as="geometry" />
+        </mxCell>
+<mxCell id="eb0a" edge="1" parent="host" source="b0_sshd" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="b0_py" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="eb0b" edge="1" parent="host" source="b0_py" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="b0_ssh" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="eb1a" edge="1" parent="host" source="b1_sshd" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="b1_py" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="eb1b" edge="1" parent="host" source="b1_py" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="b1_ssh" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="inet" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=11;align=center;spacing=6;fillColor=none;strokeColor=#999999;dashed=1;verticalAlign=top;" value="&lt;b&gt;Internet&lt;/b&gt;" vertex="1">
+          <mxGeometry height="585" width="200" x="1465" y="85" as="geometry" />
+        </mxCell>
+        <mxCell id="corp" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#f5f5f5;strokeColor=#666666;" value="&lt;b&gt;corporate proxy&lt;/b&gt;&lt;br&gt;(optional)" vertex="1">
+          <mxGeometry height="55" width="170" x="1480" y="125" as="geometry" />
+        </mxCell>
+        <mxCell id="targets" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;verticalAlign=top;" value="&lt;b&gt;allowed targets&lt;/b&gt;" vertex="1">
+          <mxGeometry height="207" width="180" x="1475" y="195" as="geometry" />
+        </mxCell>
+        <mxCell id="llm" parent="targets" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#f5f5f5;strokeColor=#666666;" value="&lt;b&gt;LLM APIs&lt;/b&gt;" vertex="1">
+          <mxGeometry height="40" width="170" x="5" y="27" as="geometry" />
+        </mxCell>
+        <mxCell id="repos" parent="targets" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#f5f5f5;strokeColor=#666666;" value="&lt;b&gt;package registries&lt;/b&gt;" vertex="1">
+          <mxGeometry height="40" width="170" x="5" y="72" as="geometry" />
+        </mxCell>
+        <mxCell id="web" parent="targets" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#f5f5f5;strokeColor=#666666;" value="&lt;b&gt;websites&lt;/b&gt;" vertex="1">
+          <mxGeometry height="40" width="170" x="5" y="117" as="geometry" />
+        </mxCell>
+                <mxCell id="mcpsrv" parent="targets" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#f5f5f5;strokeColor=#666666;" value="&lt;b&gt;MCP servers&lt;/b&gt;" vertex="1">
+          <mxGeometry height="40" width="170" x="5" y="162" as="geometry" />
+        </mxCell>
+<mxCell id="gitlab" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#f5f5f5;strokeColor=#666666;" value="&lt;b&gt;gitlab.example.com&lt;/b&gt;" vertex="1">
+          <mxGeometry height="60" width="170" x="1480" y="407.5" as="geometry" />
+        </mxCell>
+        <mxCell id="github" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#f5f5f5;strokeColor=#666666;" value="&lt;b&gt;github.com&lt;/b&gt;" vertex="1">
+          <mxGeometry height="60" width="170" x="1480" y="587.5" as="geometry" />
+        </mxCell>
+                <mxCell id="e_opt" edge="1" parent="1" source="optabox" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.75;entryY=0;entryDx=0;entryDy=0;dashed=1;" target="agent" value="symlinks ~/.claude …">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_lab1" edge="1" parent="1" source="lab_ui" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="lab_insp" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_lab2" edge="1" parent="1" source="lab_insp" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.8;entryDx=0;entryDy=0;" target="proxy" value="HTTPS_PROXY">
+          <mxGeometry relative="1" x="0.2" as="geometry">
+            <mxPoint as="offset" />
+            <Array as="points">
+              <mxPoint x="1245" y="820" />
+              <mxPoint x="1245" y="299" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+<mxCell id="e1" edge="1" parent="1" source="env" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.7;entryDx=0;entryDy=0;" target="p_listen" value="HTTP(S) + token">
+          <mxGeometry relative="1" x="0.0948" y="-20" as="geometry">
+            <mxPoint as="offset" />
+            <Array as="points">
+              <mxPoint x="740" y="585" />
+              <mxPoint x="740" y="163.5" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e5" edge="1" parent="1" source="apt" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.3;entryDx=0;entryDy=0;dashed=1;" target="p_listen" value="apt / npm">
+          <mxGeometry relative="1" x="0.5531" y="2" as="geometry">
+            <mxPoint x="-1" as="offset" />
+            <Array as="points">
+              <mxPoint x="720" y="230" />
+              <mxPoint x="720" y="141.5" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e2" edge="1" parent="1" source="rt" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.75;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="b0_sshd" value="SSH :2223">
+          <mxGeometry relative="1" x="0.3506" y="-5" as="geometry">
+            <mxPoint x="5" y="-5" as="offset" />
+            <Array as="points">
+              <mxPoint x="770" y="515" />
+              <mxPoint x="770" y="437.5" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e3" edge="1" parent="1" source="rt" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.9;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="b1_sshd" value="SSH :2222">
+          <mxGeometry relative="1" x="-0.0578" as="geometry">
+            <Array as="points">
+              <mxPoint x="720" y="533" />
+              <mxPoint x="720" y="617.5" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e6" edge="1" parent="1" source="creds" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.2;entryY=0;entryDx=0;entryDy=0;dashed=1;" target="rt" value="copies key">
+          <mxGeometry relative="1" x="-0.8413" y="5" as="geometry">
+            <mxPoint as="offset" />
+            <Array as="points">
+              <mxPoint x="195" y="380" />
+              <mxPoint x="324" y="380" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e8" edge="1" parent="1" source="upstream" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="corp" value="">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1430" y="152.5" as="sourcePoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e9" edge="1" parent="1" source="corp" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" target="targets" value="">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="eb0c" edge="1" parent="1" source="b0_ssh" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="gitlab" value="direct">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="eb1c" edge="1" parent="1" source="b1_ssh" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" target="github" value="direct">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e13" edge="1" parent="1" source="hws" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" target="ws" value="virtiofs">
+          <mxGeometry relative="1" x="-0.4286" as="geometry">
+            <mxPoint as="offset" />
+            <Array as="points">
+              <mxPoint x="170" y="810" />
+              <mxPoint x="185" y="810" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e14" edge="1" parent="1" source="vscode" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.3;entryY=1;entryDx=0;entryDy=0;" target="vm_sshd" value="Remote-SSH">
+          <mxGeometry relative="1" x="-0.5489" as="geometry">
+            <mxPoint as="offset" />
+            <Array as="points">
+              <mxPoint x="430" y="810" />
+              <mxPoint x="441.5" y="810" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e15" edge="1" parent="1" source="cli" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.8;entryY=1;entryDx=0;entryDy=0;dashed=1;" target="vm_sshd" value="limactl shell">
+          <mxGeometry relative="1" x="-0.6667" as="geometry">
+            <mxPoint as="offset" />
+            <Array as="points">
+              <mxPoint x="635" y="810" />
+              <mxPoint x="594" y="810" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="upstream" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontSize=10;align=center;spacing=6;fillColor=#ffffff;strokeColor=#999999;" value="&lt;b&gt;upstream proxy&lt;/b&gt;&lt;br&gt;:3128, optional" vertex="1">
+          <mxGeometry height="140" width="90" x="1265" y="82" as="geometry" />
+        </mxCell>
+        <mxCell id="e7" edge="1" parent="1" source="p_up" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;fontSize=10;labelBackgroundColor=#ffffff;exitX=1;exitY=0.5;exitDx=0;exitDy=0;" target="upstream" value="">
+          <mxGeometry relative="1" x="-0.0095" as="geometry">
+            <mxPoint x="1250" y="155" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

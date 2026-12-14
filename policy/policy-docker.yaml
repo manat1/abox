@@ -1,0 +1,22 @@
+# Rootless Docker daemons of all boxes (identities <box>.docker). Included by policy.yaml, restricted to
+# the group abox-docker.
+
+rules:
+  - name: abox-docker-registries
+    description: Image pulls of the rootless Docker daemon.
+    groups: [abox-docker, abox-agents]
+    match:
+      hosts: [
+        auth.docker.io,                    # Docker Hub: pull token (anonymous)
+        registry-1.docker.io,              # Docker Hub: registry API (manifests, redirects to layers)
+        production.cloudflare.docker.com,  # Docker Hub: layer downloads (CDN)
+        # Docker Hub: layer downloads from Cloudflare R2 (Docker's own bucket; redirect target since late 2024)
+        docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com,
+        production.cloudfront.docker.com,  # Docker Hub: older layer CDN
+        ghcr.io,                           # GitHub Container Registry: registry API
+        pkg-containers.githubusercontent.com,  # GitHub Container Registry: layer downloads
+        registry.hub.docker.com      
+      ]
+      schemes: [https]
+      methods: [GET, HEAD]
+    action: allow

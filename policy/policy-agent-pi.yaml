@@ -1,0 +1,7 @@
+# pi in all boxes (identities <box>.pi). Included by policy.yaml, restricted to the group abox-pi.
+#
+# pi has no model API of its own: it gets the rules of policy-agent-claude.yaml (Anthropic provider) and
+# policy-agent-copilot.yaml (GitHub Copilot provider) through their include scopes in policy.yaml.
+# Only rules that concern pi alone belong here.
+
+rules: []

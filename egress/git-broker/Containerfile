@@ -1,0 +1,24 @@
+# Git SSH broker. Build context: egress/ (needs proxy/ and git-broker/).
+FROM docker.io/library/alpine:3.24
+
+# Corporate CAs for apk behind the TLS-intercepting corporate proxy (build time only): the PEM files of
+# $ABOX_HOME/ca/, passed by egress/Justfile (git-broker-build, update); empty = public roots only.
+ARG CA_BUNDLE=""
+RUN printf '%s\n' "$CA_BUNDLE" >>/etc/ssl/certs/ca-certificates.crt \
+ && apk add --no-cache openssh-server openssh-client python3 py3-ruamel.yaml \
+ && adduser -D -H -s /bin/sh -h /run/git-broker git \
+ && sed -i 's/^git:!/git:*/' /etc/shadow \
+ && rm -f /etc/ssh/ssh_host_*
+
+# sshd requires AuthorizedKeysCommand and its directory to be root-owned and not writable by others,
+# so the code is part of the image (rebuild after changes: just git-broker-build).
+COPY proxy/policy_engine.py proxy/git_policy.py proxy/logtee.py /usr/local/lib/git-broker/
+COPY git-broker/git-broker.py git-broker/authorized-keys.py /usr/local/lib/git-broker/
+COPY git-broker/sshd_config /etc/ssh/sshd_config
+COPY git-broker/entrypoint.sh /usr/local/bin/git-broker-entrypoint
+RUN chmod 755 /usr/local/lib/git-broker/*.py /usr/local/bin/git-broker-entrypoint \
+ && chmod 644 /usr/local/lib/git-broker/policy_engine.py /usr/local/lib/git-broker/git_policy.py \
+    /usr/local/lib/git-broker/logtee.py
+
+EXPOSE 2222
+ENTRYPOINT ["/usr/local/bin/git-broker-entrypoint"]

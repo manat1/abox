@@ -1,0 +1,36 @@
+# Git-over-SSH policy for the git broker (git-broker/). Hot: read on every connection.
+#
+# Example: `abox proxy setup` copies it to $ABOX_HOME/git/ (once); the broker uses that copy.
+#
+#   clients/groups: like policy.yaml 
+#                   (identities and groups from clients.yaml, SSH keys in `ssh_keys`)
+#   repos:          GitLab paths without ".git", case-insensitive. 
+#                   "*" = one segment, 
+#                   "**" = any depth,
+#                   "~regex" = regex. 
+#                   Example: "team/**", "team/tools/*", "team/tools/abox"
+#                   Placeholders ${POLICY_NAME} are replaced by POLICY_* values from $ABOX_HOME/egress.env
+#                   (e.g. "${POLICY_GITLAB_USER}/**"), so personal namespaces stay out of git.
+#   operations:     fetch (clone/fetch/pull/archive, LFS download) 
+#                   push (incl. LFS upload);
+#                   default: both
+#   action:         allow | deny. First matching rule wins, otherwise default_action.
+#
+# Test without a connection:  
+#                   just git-eval --client mybox.copilot push group/repo
+
+default_action: deny
+
+rules:
+  - name: agents-no-push-to-protected
+    description: Example of a deny before broader allows.
+    groups: [abox-agents]
+    repos: ["**/infrastructure-*"]
+    operations: [push]
+    action: deny
+
+  - name: agents-own-repos
+    description: Agents may read and push the user's personal namespace.
+    groups: [abox-agents]
+    repos: ["${POLICY_GITLAB_USER}/**"]
+    action: allow

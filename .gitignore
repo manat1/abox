@@ -1,0 +1,37 @@
+# Own configuration and secrets live outside the repository: $ABOX_HOME (~/.config/abox) and $ABOX_STATE
+# (~/.local/state/abox), see README.md. The entries below protect checkouts from before that layout
+# (just migrate copies their content); keep them until no old checkout has these files.
+/secrets/
+/policy/clients.yaml
+/egress/.env
+/egress/proxy-credentials/
+/logs/
+/boxes/
+
+# Python
+/egress/.venv/
+__pycache__/
+.pytest_cache/
+
+# Logs and temporary files
+*.log
+*.tmp
+.cache/
+
+# Editors
+.vscode/
+.idea/
+*~
+*.swp
+*.swo
+
+# Temporary files, eg. draw.io, vim, emacs, etc.
+.$*
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Worktrees of Claude Code
+/.claude/worktrees/

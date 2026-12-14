@@ -1,0 +1,867 @@
+# Boxes (Lima VMs) of abox: cd box && BOX=<box> just (or just --justfile box/Justfile …).
+# BOX selects the box (required, no default; VM_NAME still works as fallback): $ABOX_HOME/boxes/<name>/box.env.
+# A box has exactly one agent (AGENT) plus "shell"; each gets the egress identity "<name>.<agent>".
+#
+# Development tool and building blocks of the abox CLI. Recipes in group "cli" are the interface of scripts/abox-core:
+# renaming them or changing their arguments needs the same change there; just test checks that every recipe
+# called exists (tests/test_cli_contract.py).
+
+# box.env is only read by recipes that need it (new, list and destroy work without one).
+set lazy
+
+project_dir := source_directory()
+root_dir := parent_directory(project_dir)
+# Own configuration and secrets/runtime data live outside the repository (same defaults: scripts/abox,
+# box/abox_paths.py); exported for egress/Justfile and the Python tools.
+export ABOX_HOME := env("ABOX_HOME", home_directory() / ".config" / "abox")
+export ABOX_STATE := env("ABOX_STATE", home_directory() / ".local" / "state" / "abox")
+boxes_dir := ABOX_HOME / "boxes"
+# Only evaluated by recipes that act on a box (set lazy): fails with the list of boxes if BOX is unset.
+name := shell('[ -n "$1" ] || { echo "no box selected: BOX=<box> just <recipe> (boxes: $(ls "$2" 2>/dev/null | paste -sd" " -))" >&2; exit 1; }; printf %s "$1"', env("BOX", env("VM_NAME", "")), boxes_dir)
+box_env := boxes_dir / name / "box.env"
+_box := '[ -f "$1" ] || { echo "no box definition: $1 (abox new <box> --agent <agent>)" >&2; exit 1; }; . "$1"; '
+# The box agent (copilot | claude | pi, see guest/agents.conf); "shell" is always added.
+agent := shell(_box + 'printf %s "${AGENT:?AGENT missing in $1}"', box_env)
+agents := agent + " shell"
+# Fixed host port for SSH into the VM (VS Code Remote-SSH); must be unique per box.
+ssh_port := shell(_box + 'printf %s "${SSH_PORT:?SSH_PORT missing in $1}"', box_env)
+# Host directory mounted as /workspace.
+workspace_dir := shell(_box + 'printf %s "${WORKSPACE:?WORKSPACE missing in $1}"', box_env)
+# Git hosts routed to the git broker instances ("host[=port] ...", port = listen port of the broker; default 2223).
+# Without GIT_HOSTS in box.env: all brokers of $ABOX_HOME/git/brokers.conf (egress/git-broker/brokers.sh git-hosts).
+brokers_sh := root_dir / "egress" / "git-broker" / "brokers.sh"
+brokers_conf := ABOX_HOME / "git" / "brokers.conf"
+git_hosts := shell(_box + 'printf %s "${GIT_HOSTS:-$("$2" git-hosts "$3")}"', box_env, brokers_sh, brokers_conf)
+# Skills of the box agent from skills/<name>/ ("name ...", see skills/README.md), managed by skills.py.
+skills := shell(_box + 'printf %s "${SKILLS:-}"', box_env)
+skills_py := project_dir / "skills.py"
+# Global instructions of the box agent from instructions/<name>.md ("base <extension> ...", in this order).
+instructions := shell(_box + 'printf %s "${INSTRUCTIONS:-}"', box_env)
+instructions_py := project_dir / "instructions.py"
+# MCP servers of the box agent from mcp/<name>.yaml ("name ..."); tokens and rules live in the egress proxy.
+mcp_servers := shell(_box + 'printf %s "${MCP_SERVERS:-}"', box_env)
+mcp_py := project_dir / "mcp.py"
+agents_conf := project_dir / "guest" / "agents.conf"
+egress_just := root_dir / "egress" / "Justfile"
+clients_yaml := ABOX_STATE / "clients" / "clients.yaml"
+# Per-box egress rules: $ABOX_HOME/boxes/<box>/policy.yaml, loaded by policy/policy.yaml ({boxes: ../boxes}) with box scope.
+broker_hostkey := ABOX_STATE / "secrets" / "egress" / "git-broker" / "ssh_host_ed25519_key.pub"
+ca_cert := ABOX_STATE / "secrets" / "egress" / "pki" / "abox-egress-root-ca.crt"
+# Proxy tokens and git SSH keys of this box: <identity>.token, <agent>.ssh (identity <box>.system = the VM itself).
+secrets := ABOX_STATE / "secrets" / "boxes" / name
+template := project_dir / "abox.yaml"
+ssh_config := secrets / "ssh_config"
+# SSH host alias of the box for user "agent" (VS Code Remote-SSH, ssh abox-<box>); lima-<box> is the Lima admin.
+ssh_host := "abox-" + name
+
+[private]
+default: help
+
+# Show recipes
+help:
+    @printf '%s\n' 'Variable: BOX (box from $ABOX_HOME/boxes/<name>/box.env, required).' 'ABOX_HOME:  {{ABOX_HOME}}' 'ABOX_STATE: {{ABOX_STATE}}' "Box: {{env("BOX", env("VM_NAME", "(none)"))}}" ''
+    @just --justfile "{{source_file()}}" --list
+
+# Define a new box
+[group("cli")]
+[positional-arguments]
+new box agent workspace="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    box=$1 agent=$2 workspace=${3:-}
+    known=$(grep -Ev '^\s*(#|$)' "{{agents_conf}}" | cut -d= -f1 | tr -d ' ' | grep -vx shell | paste -sd' ' -)
+    usage() {
+      echo "$1" >&2
+      echo "usage: just new <box> <agent> [workspace]" >&2
+      echo "  box        a-z, 0-9, -; max 31 characters" >&2
+      echo "  agent      one of: $known" >&2
+      echo "  workspace  host directory for /workspace (default: ~/Workspace/agent-workspace-<box>)" >&2
+      exit 2
+    }
+    [[ $box =~ ^[a-z][a-z0-9-]{0,30}$ ]] || usage "invalid box name '$box'"
+    dir="{{boxes_dir}}/$box"
+    [[ ! -e $dir ]] || { echo "box '$box' already exists: $dir" >&2; exit 1; }
+    [[ " $known " == *" $agent "* ]] || usage "unknown agent '$agent'"
+    port=60021
+    for f in "{{boxes_dir}}"/*/box.env; do
+      [[ -f $f ]] || continue
+      p=$(. "$f" && printf '%s' "${SSH_PORT:-0}")
+      ((p > port)) && port=$p
+    done
+    port=$((port + 1))
+    # $HOME stays literal in box.env; it is expanded when the file is read.
+    ws=${workspace:-'$HOME/Workspace/agent-workspace-'$box}
+    mkdir -p "$dir"
+    {
+      echo "# Box \"$box\": abox <command> --box $box (abox up --box $box, abox run --box $box). Sourced by box/Justfile and scripts/abox-core (POSIX sh)."
+      echo "# The box agent (copilot | claude | pi); \"shell\" is always added. Egress identities: $box.<agent>."
+      echo "AGENT=$agent"
+      echo "# Host port for SSH into the VM (VS Code Remote-SSH); unique per box."
+      echo "SSH_PORT=$port"
+      echo "# Host directory mounted as /workspace. Own directory per box: agents of different boxes cannot"
+      echo "# influence each other through files (git hooks, .vscode/tasks.json, …)."
+      echo "WORKSPACE=\"$ws\""
+      echo "# Git hosts reachable over SSH, each via its git broker (\"host=port ...\", port = listen port in"
+      echo "# \$ABOX_HOME/git/brokers.conf). Default: all brokers. Applied by \`abox up --box $box\`."
+      echo "#GIT_HOSTS=\"github.com=2222\""
+      echo "# Ports of services in the box, reachable on the host's localhost with \`abox tunnel --box $box\`:"
+      echo "#   \"<port> ...\" or <host port>:<box port>, e.g. \"3000 8000:80\" (host 8888 is the egress proxy)."
+      echo "#TUNNEL_PORTS=\"3000\""
+      echo "# Skills from skills/<name>/ (\$ABOX_HOME/skills or abox) for the box agent (\"name ...\", abox skills). Applied by \`abox up --box $box\`."
+      echo "SKILLS=\"abox-environment\""
+      echo "# Global instructions for the box agent: instructions/<name>.md (\$ABOX_HOME/instructions or abox), concatenated in this order (base first, then"
+      echo "# box extensions, abox instructions). Applied by \`abox up --box $box\`."
+      echo "INSTRUCTIONS=\"base\""
+      echo "# MCP servers from mcp/<name>.yaml (\$ABOX_HOME/mcp or abox) for the box agent (\"name ...\", abox mcp). Applied by \`abox up --box $box\`."
+      echo "# Each also needs a rule in policy.yaml (abox policy --box $box) and its token (abox cred add --box $box)."
+      echo "#MCP_SERVERS=\"\""
+    } >"$dir/box.env"
+    BOX=$box just --justfile "{{source_file()}}" validate
+    just --justfile "{{source_file()}}" _box-policy "$box"
+    echo "created $dir/box.env (agent $agent, SSH port $port) and $dir/policy.yaml"
+    echo "next: abox up --box $box"
+
+# List boxes
+[group("cli")]
+list:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    status=$(limactl list --format '{{{{.Name}} {{{{.Status}}' 2>/dev/null || true)
+    printf '%-20s %-8s %-6s %-9s %s\n' BOX AGENT PORT VM WORKSPACE
+    for f in "{{boxes_dir}}"/*/box.env; do
+      [[ -f $f ]] || continue
+      box=$(basename "$(dirname "$f")")
+      IFS='|' read -r agent port ws < <(. "$f" && printf '%s|%s|%s\n' "${AGENT:--}" "${SSH_PORT:--}" "${WORKSPACE:--}")
+      vm=$(awk -v n="$box" '$1 == n {print $2}' <<<"$status")
+      printf '%-20s %-8s %-6s %-9s %s\n' "$box" "$agent" "$port" "${vm:-none}" "$ws"
+    done
+
+# Check box.env
+[group("cli")]
+validate:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    box="{{name}}" f="{{box_env}}"
+    err() { echo "box '$box': $*" >&2; exit 1; }
+    [[ $box =~ ^[a-z][a-z0-9-]{0,30}$ ]] || err "invalid name (a-z, 0-9, -; max 31)"
+    [[ -f $f ]] || err "no box definition $f (abox new $box --agent <agent>)"
+    IFS='|' read -r agent port ws < <(. "$f" && printf '%s|%s|%s\n' "${AGENT:-}" "${SSH_PORT:-}" "${WORKSPACE:-}")
+    known=$(grep -Ev '^\s*(#|$)' "{{agents_conf}}" | cut -d= -f1 | tr -d ' ' | grep -vx shell | paste -sd' ' -)
+    [[ -n $agent && " $known " == *" $agent "* ]] || err "AGENT must be one of: $known (got '$agent')"
+    [[ $port =~ ^[0-9]+$ ]] && ((port >= 1024 && port <= 65535)) || err "SSH_PORT must be 1024-65535 (got '$port')"
+    for other in "{{boxes_dir}}"/*/box.env; do
+      [[ -f $other && $other != "$f" ]] || continue
+      p=$(. "$other" && printf '%s' "${SSH_PORT:-}")
+      [[ $p != "$port" ]] || err "SSH_PORT $port is also used by $(basename "$(dirname "$other")")"
+    done
+    [[ $ws == /* ]] || err "WORKSPACE must be an absolute path (got '$ws')"
+    ws=${ws%/}
+    [[ -n $ws && $ws != "$HOME" ]] || err "WORKSPACE must not be / or \$HOME (got '$ws')"
+    # The workspace is mounted into the VM: it must neither contain nor lie in abox or its configuration/secrets.
+    for d in "{{root_dir}}" "{{ABOX_HOME}}" "{{ABOX_STATE}}"; do
+      d=${d%/}
+      [[ $d != "$ws"/* && $ws != "$d" && $ws != "$d"/* ]] \
+        || err "WORKSPACE must not be $d, a parent or a directory in it (got '$ws')"
+    done
+    hosts=$(. "$f" && printf '%s' "${GIT_HOSTS:-$("{{brokers_sh}}" git-hosts "{{brokers_conf}}")}")
+    for entry in $hosts; do
+      [[ $entry =~ ^[A-Za-z0-9.-]+(=[0-9]{1,5})?$ ]] || err "GIT_HOSTS entry must be host[=port] (got '$entry')"
+    done
+    tunnel=$(. "$f" && printf '%s' "${TUNNEL_PORTS:-}") seen=" "
+    for entry in $tunnel; do
+      [[ $entry =~ ^([1-9][0-9]{0,4}:)?[1-9][0-9]{0,4}$ ]] && ((${entry%%:*} <= 65535 && ${entry#*:} <= 65535)) \
+        || err "TUNNEL_PORTS entry must be <port> or <host port>:<box port>, 1-65535 (got '$entry')"
+      [[ ${entry%%:*} != "$port" ]] || err "TUNNEL_PORTS host port ${entry%%:*} is the SSH_PORT"
+      [[ $seen != *" ${entry%%:*} "* ]] || err "TUNNEL_PORTS host port ${entry%%:*} given twice"
+      seen+="${entry%%:*} "
+    done
+    skills=$(. "$f" && printf '%s' "${SKILLS:-}")
+    # shellcheck disable=SC2086 # SKILLS is a space-separated list
+    python3 "{{skills_py}}" check "$agent" $skills 2>&1 | sed "s/^/box '$box': /" >&2
+    instructions=$(. "$f" && printf '%s' "${INSTRUCTIONS:-}")
+    # shellcheck disable=SC2086 # INSTRUCTIONS is a space-separated list
+    python3 "{{instructions_py}}" check $instructions 2>&1 | sed "s/^/box '$box': /" >&2
+    mcp=$(. "$f" && printf '%s' "${MCP_SERVERS:-}")
+    # shellcheck disable=SC2086 # MCP_SERVERS is a space-separated list
+    python3 "{{mcp_py}}" check $mcp 2>&1 | sed "s/^/box '$box': /" >&2
+    echo "box '$box' ok (agent $agent, SSH port $port, workspace $ws, git hosts: $hosts${tunnel:+, tunnel ports: $tunnel}${skills:+, skills: $skills}${instructions:+, instructions: $instructions}${mcp:+, mcp: $mcp})"
+
+# Create proxy identities and keys
+identities: validate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    install -d -m 700 "{{secrets}}"
+    # Box policy skeleton (boxes/<box>/policy.yaml) for boxes defined without one; no-op otherwise.
+    just --justfile "{{source_file()}}" _box-policy "{{name}}" >/dev/null
+    groups_for() {
+      case $1 in
+        system) echo "abox-system" ;;
+        docker) echo "abox-docker" ;;
+        shell) echo "abox-agents" ;;
+        # VS Code Remote-SSH sessions get the rights of the box agent.
+        vscode) echo "abox-agents abox-vscode abox-{{agent}}" ;;
+        *) echo "abox-agents abox-$1" ;;
+      esac
+    }
+    # <box>.system: the VM itself (root: apt, npm -g, agentctl update), used during bootstrap.
+    for suffix in system docker {{agents}} vscode; do
+      client="{{name}}.$suffix"
+      file="{{secrets}}/$suffix.token"
+      [[ -s $file ]] && { echo "exists: $client"; continue; }
+      args=()
+      for g in $(groups_for "$suffix"); do args+=(--group "$g"); done
+      out=$(just --justfile "{{egress_just}}" add-client "$client" "${args[@]}" 2>&1) \
+        || out=$(just --justfile "{{egress_just}}" rotate-client "$client" 2>&1) \
+        || { echo "$out" >&2; exit 1; }
+      token=$(sed -n 's/^token: *//p' <<<"$out")
+      [[ -n $token ]] || { echo "no token in output for $client" >&2; exit 1; }
+      (umask 077 && printf '%s\n' "$token" >"$file")
+      echo "created: $client ($(groups_for "$suffix"))"
+    done
+    # Git SSH keys for the git broker (agents only); the broker maps the key to the identity.
+    for a in {{agents}} vscode; do
+      client="{{name}}.$a"
+      key="{{secrets}}/$a.ssh"
+      [[ -f $key ]] || ssh-keygen -q -t ed25519 -N '' -C "$client" -f "$key"
+      just --justfile "{{egress_just}}" add-ssh-key "$client" <"$key.pub"
+    done
+
+# Create the VM
+create: identities
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "{{workspace_dir}}"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    just --justfile "{{source_file()}}" _render "$tmp/{{name}}.yaml"
+    limactl create --tty=false --name "{{name}}" "$tmp/{{name}}.yaml"
+
+# Renders the complete VM config (template, base images and guest/ scripts embedded) from abox.yaml and box.env.
+# create uses it, config-diff and reconfigure compare it with ~/.lima/<box>/lima.yaml: Lima embeds everything at
+# create time, so later changes of abox.yaml or guest/ only reach an existing VM through reconfigure.
+[private]
+[positional-arguments]
+_render out:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ca="{{ca_cert}}"
+    [[ -f $ca ]] || { echo "missing $ca - run 'just ca' in egress/" >&2; exit 1; }
+    token="{{secrets}}/system.token"
+    [[ -s $token ]] || { echo "missing $token - run 'just identities'" >&2; exit 1; }
+    limactl template copy --tty=false --embed-all \
+      --param EgressClient="{{name}}.system" \
+      --param EgressToken="$(cat "$token")" \
+      --param Agent="{{agent}}" \
+      --param AgentUID="$(id -u)" \
+      --param GitHosts="{{git_hosts}}" \
+      --set '.ssh.localPort = {{ssh_port}}' \
+      --set '.mounts[0].location = "{{workspace_dir}}"' \
+      --set '.caCerts.files[0] = "{{ca_cert}}"' \
+      "{{template}}" "$1"
+
+# Compare VM config with abox.yaml, guest/, box.env (-v: diff)
+config-diff *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    vm="{{name}}"
+    case "{{flags}}" in "") verbose=false ;; -v) verbose=true ;; *) echo "usage: just config-diff [-v]" >&2; exit 2 ;; esac
+    limactl list -q | grep -qx "$vm" || { echo "VM $vm does not exist" >&2; exit 1; }
+    have="$(limactl list "$vm" --format '{{{{.Dir}}')/lima.yaml"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    just --justfile "{{source_file()}}" _render "$tmp/lima.yaml"
+    if cmp -s "$have" "$tmp/lima.yaml"; then
+      echo "VM config of $vm is up to date"
+      exit 0
+    fi
+    # Never print the VM token.
+    diff -u "$have" "$tmp/lima.yaml" | sed -E 's/^([-+ ][[:space:]]*EgressToken:).*/\1 ***/' >"$tmp/diff" || true
+    changed=$(grep -cE '^[-+][^-+]' "$tmp/diff" || true)
+    echo "VM config of $vm is OUTDATED: $changed lines differ from abox.yaml/guest/box.env (abox update --box $vm)"
+    if $verbose; then sed 1,2d "$tmp/diff"; fi
+    exit 1
+
+# Apply abox.yaml, guest/, box.env to the VM config
+reconfigure:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    vm="{{name}}"
+    dir=$(limactl list "$vm" --format '{{{{.Dir}}')
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    just --justfile "{{source_file()}}" _render "$tmp/lima.yaml"
+    if cmp -s "$dir/lima.yaml" "$tmp/lima.yaml"; then
+      echo "VM config of $vm is up to date"
+      exit 0
+    fi
+    just --justfile "{{source_file()}}" config-diff -v || true
+    limactl validate "$tmp/lima.yaml" >/dev/null
+    mkdir -p "{{workspace_dir}}"
+    if [[ $(limactl list "$vm" --format '{{{{.Status}}') == Running ]]; then
+      limactl stop "$vm"
+    fi
+    cp -p "$dir/lima.yaml" "$dir/lima.yaml.abox-bak"
+    cp "$tmp/lima.yaml" "$dir/lima.yaml"
+    echo "VM config of $vm updated (previous: $dir/lima.yaml.abox-bak); applied at the next start"
+    echo "note: the package/agent part of guest/provision.sh only runs on a new VM (abox update --box $vm --recreate)"
+
+# Start the VM
+start:
+    limactl start --tty=false "{{name}}"
+
+# Push credentials into the VM
+creds:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for a in docker {{agents}} vscode; do
+      limactl shell "{{name}}" sudo agentctl creds set "$a" --client "{{name}}.$a" <"{{secrets}}/$a.token"
+    done
+    if [[ -f "{{broker_hostkey}}" ]]; then
+      limactl shell "{{name}}" sudo agentctl git-hostkey <"{{broker_hostkey}}"
+      for a in {{agents}} vscode; do
+        limactl shell "{{name}}" sudo agentctl creds set-ssh-key "$a" <"{{secrets}}/$a.ssh"
+      done
+    else
+      echo "no git broker host key ({{broker_hostkey}}); run 'just git-broker-init' in egress/" >&2
+    fi
+    limactl shell "{{name}}" sudo agentctl vscode-env
+
+# Set up and start
+[group("cli")]
+up: validate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if limactl list -q | grep -qx "{{name}}"; then
+      just --justfile "{{source_file()}}" sync
+    else
+      just --justfile "{{source_file()}}" create
+    fi
+    just --justfile "{{source_file()}}" start creds skills-sync instructions-sync mcp-sync
+
+# Apply WORKSPACE and GIT_HOSTS to the VM
+sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    vm="{{name}}"
+    edits=()
+    # WORKSPACE: the /workspace mount (mounts[0], set by create).
+    want_ws="{{workspace_dir}}"
+    want_ws=${want_ws%/}
+    have_ws=$(limactl list "$vm" --format '{{{{(index .Config.Mounts 0).Location}}')
+    if [[ ${have_ws%/} != "$want_ws" ]]; then
+      echo "WORKSPACE of $vm: '$have_ws' -> '$want_ws' (files are not moved)"
+      [[ -z $(ls -A "$have_ws" 2>/dev/null) ]] || echo "  note: '$have_ws' is not empty, move its content to '$want_ws' if needed"
+      mkdir -p "$want_ws"
+      edits+=(--set ".mounts[0].location = \"$want_ws\"")
+    fi
+    # GIT_HOSTS: Lima param GitHosts, read by boot.sh at every boot. Compared with the default broker port
+    # filled in (EgressGitPort): "host" == "host=<port>".
+    want_gh="{{git_hosts}}"
+    have_gh=$(limactl list "$vm" --format '{{{{.Config.Param.GitHosts}}')
+    port=$(limactl list "$vm" --format '{{{{.Config.Param.EgressGitPort}}')
+    norm() { local e; for e in $1; do [[ $e == *=* ]] && echo "$e" || echo "$e=${port:-2223}"; done | sort | paste -sd' ' -; }
+    if [[ $(norm "$have_gh") != "$(norm "$want_gh")" ]]; then
+      echo "GIT_HOSTS of $vm: '$have_gh' -> '$want_gh'"
+      edits+=(--set ".param.GitHosts = \"$want_gh\"")
+    fi
+    ((${#edits[@]})) || exit 0
+    if [[ $(limactl list "$vm" --format '{{{{.Status}}') == Running ]]; then
+      limactl stop "$vm"
+    fi
+    limactl edit --tty=false "$vm" "${edits[@]}"
+
+# Remove the box
+[group("cli")]
+[confirm("Delete the box VM (incl. agent logins), its proxy identities, git broker keys and secrets? [y/N]")]
+[positional-arguments]
+destroy box:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    box=$1
+    [[ $box =~ ^[a-z][a-z0-9-]{0,30}$ ]] || { echo "invalid box name '$box'" >&2; exit 1; }
+    if limactl list -q | grep -qx "$box"; then
+      limactl delete --force "$box"
+    fi
+    if [[ -f "{{clients_yaml}}" ]]; then
+      # Top-level client entries "<box>.<identity>" (and a legacy bare "<box>"; removes their SSH keys, too).
+      while read -r client; do
+        just --justfile "{{egress_just}}" remove-client "$client"
+      done < <(sed -nE "s/^  (${box}(\.[A-Za-z0-9._-]+)?):.*/\1/p" "{{clients_yaml}}")
+    fi
+    rm -rf "{{ABOX_STATE}}/secrets/boxes/$box"
+    echo "removed box '$box' (VM, proxy identities, git broker keys, secrets)"
+    echo "kept: {{boxes_dir}}/$box/ (box.env, policy.yaml; delete with rm -r), the workspace"
+    grep -qF "secrets/boxes/$box/ssh_config" "$HOME/.ssh/config" 2>/dev/null \
+      && echo "remove the line 'Include …/secrets/boxes/$box/ssh_config' from ~/.ssh/config" || true
+
+# Creates $ABOX_HOME/boxes/<box>/policy.yaml (skeleton) if missing. The proxy loads it automatically (policy/policy.yaml).
+[group("cli")]
+[private]
+[positional-arguments]
+_box-policy box:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    box=$1 file="{{boxes_dir}}/$1/policy.yaml"
+    [[ ! -f $file ]] || exit 0
+    mkdir -p "{{boxes_dir}}/$1"
+    cat >"$file" <<EOF
+    # Policy of box "$box": rules for the identities $box.<suffix> only. Loaded by policy/policy.yaml of abox
+    # (include {boxes: ../boxes}) with the scope of this directory: these rules can never apply to another box,
+    # whatever clients/groups they name. Changes are picked up by the proxy within seconds (abox policy --box $box).
+    # Denied requests of this box: abox denied --box $box
+    #
+    # Example (all identities of this box; narrow with clients: [$box.<agent>] or groups):
+    #  - name: $box-example-com
+    #    match:
+    #      hosts: [example.com, www.example.com]
+    #      methods: [GET, HEAD]
+    #    action: allow
+
+    rules: []
+    EOF
+    echo "created $file"
+
+# Set up VS Code SSH for a box
+[group("cli")]
+[positional-arguments]
+vscode-setup box="":
+    @b="${1:-${BOX:-${VM_NAME:-}}}"; [ -n "$b" ] || { echo "usage: just vscode-setup <box>" >&2; exit 2; }; \
+      BOX="$b" just --justfile "{{source_file()}}" _vscode-setup
+
+# Selects the box through BOX (global variables of this Justfile), called by vscode-setup.
+[private]
+_vscode-setup:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    key="{{secrets}}/vscode-login"
+    [[ -f $key ]] || ssh-keygen -q -t ed25519 -N '' -C "vscode-login@{{name}}" -f "$key"
+    limactl shell "{{name}}" sudo agentctl vscode-authorize <"$key.pub"
+    limactl shell "{{name}}" sudo agentctl vscode-env
+    port=$(limactl list "{{name}}" --format '{{{{.SSHLocalPort}}')
+    [[ $port == {{ssh_port}} ]] || echo "warning: VM uses SSH port $port instead of {{ssh_port}} (created before?)" >&2
+    cat >"{{ssh_config}}" <<EOF
+    # Generated by 'just vscode-setup' (abox, box {{name}}). User "agent" has no sudo.
+    Host {{ssh_host}}
+      HostName 127.0.0.1
+      Port $port
+      User agent
+      IdentityFile $key
+      IdentitiesOnly yes
+      HostKeyAlias lima-{{name}}
+      UserKnownHostsFile $HOME/.lima/{{name}}/ssh.known_hosts
+      StrictHostKeyChecking yes
+      ForwardAgent no
+      ForwardX11 no
+    EOF
+    chmod 600 "{{ssh_config}}"
+    ssh -F "{{ssh_config}}" -o BatchMode=yes {{ssh_host}} 'bash -lc "echo ssh ok: \$(id -un), proxy identity: \${ABOX_CLIENT:-missing}"'
+    grep -qF "Include {{ssh_config}}" "$HOME/.ssh/config" 2>/dev/null       || echo "next: just vscode-ssh-config (adds 'Include {{ssh_config}}' to ~/.ssh/config)"
+
+# Include SSH config in ~/.ssh/config
+[group("cli")]
+vscode-ssh-config:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    line="Include {{ssh_config}}"
+    cfg="$HOME/.ssh/config"
+    touch "$cfg"
+    if grep -qF "$line" "$cfg"; then echo "already included"; exit 0; fi
+    cp "$cfg" "$cfg.bak.abox"
+    { echo "$line"; echo; cat "$cfg.bak.abox"; } >"$cfg"
+    chmod 600 "$cfg"
+    echo "added '$line' to $cfg (backup: $cfg.bak.abox)"
+
+# Open in VS Code
+vscode:
+    code --remote "ssh-remote+{{ssh_host}}" /workspace
+
+# Run an agent
+[group("cli")]
+[positional-arguments]
+run *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    usage() {
+      [[ -z ${1:-} ]] || echo "$1" >&2
+      echo "usage: just run [--workdir DIR] [<agent>] [-- ARGS]" >&2
+      echo "  --workdir DIR  working directory in the VM; relative paths are under /workspace" >&2
+      echo "  <agent>        {{agent}} (default) or shell (box {{name}}, BOX selects the box)" >&2
+      echo "  -- ARGS        passed to the agent" >&2
+      exit 2
+    }
+    workdir=/workspace
+    while (($#)); do
+      case "$1" in
+        --workdir)
+          (($# >= 2)) && [[ -n $2 ]] || usage "--workdir needs a directory"
+          workdir=$2
+          shift 2
+          ;;
+        --)
+          break
+          ;;
+        -h|--help)
+          usage
+          ;;
+        -*)
+          usage "unknown option: $1"
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+    [[ $workdir == /* ]] || workdir="/workspace/$workdir"
+    agent={{agent}}
+    if (($#)) && [[ $1 != -- ]]; then
+      agent=$1
+      shift
+    fi
+    [[ $agent == {{agent}} || $agent == shell ]] || usage "unknown agent '$agent' for box {{name}}"
+    [[ ${1:-} != -- ]] || shift
+    exec limactl shell --workdir /workspace "{{name}}" agentctl run --workdir "$workdir" "$agent" -- "$@"
+
+# Admin shell
+shell:
+    limactl shell "{{name}}"
+
+# VM status
+[group("cli")]
+status:
+    limactl list "{{name}}"
+    limactl shell "{{name}}" agentctl status
+
+# Check proxy authentication
+[group("cli")]
+check:
+    limactl shell "{{name}}" agentctl check
+
+# Versions in the VM, config state
+[group("cli")]
+versions:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    vm="{{name}}" rc=0
+    limactl list -q | grep -qx "$vm" || { echo "VM $vm does not exist (abox up --box $vm)"; exit 1; }
+    dir=$(limactl list "$vm" --format '{{{{.Dir}}')
+    status=$(limactl list "$vm" --format '{{{{.Status}}')
+    echo "VM $vm: $status, created with Lima $(cat "$dir/lima-version" 2>/dev/null || echo '?'), host: $(limactl --version)"
+    just --justfile "{{source_file()}}" config-diff || rc=1
+    if [[ $status != Running ]]; then
+      echo "VM is not running: guest versions skipped"
+      exit $rc
+    fi
+    if ! limactl shell "$vm" cat /etc/abox/agents.conf 2>/dev/null | cmp -s - "{{agents_conf}}"; then
+      echo "agents.conf in the VM differs from box/guest/agents.conf (abox update --box $vm)"
+      rc=1
+    fi
+    limactl shell "$vm" sudo bash -s <<'EOF' || rc=1
+    . /etc/os-release
+    echo "os:         $PRETTY_NAME ($(cat /etc/debian_version)), kernel $(uname -r)"
+    echo "provisioned: $(cat /var/lib/abox/provisioned 2>/dev/null || echo NO)"
+    echo "node:       $(node --version 2>/dev/null || echo -), npm $(npm --version 2>/dev/null || echo -)"
+    echo "python:     $(python3 --version 2>&1)"
+    echo "docker:     $(docker --version 2>/dev/null || echo -)"
+    echo "git:        $(git --version 2>/dev/null || echo -)"
+    echo "agent CLIs:"
+    npm ls -g --depth=0 2>/dev/null | tail -n +2 | grep . | sed 's/^[^[:alnum:]@]*/  /'
+    n=$(apt list --upgradable 2>/dev/null | grep -c '\[upgradable' || true)
+    echo "apt:        $n upgradable packages (as of the last apt-get update)"
+    if [ -f /var/run/reboot-required ]; then echo "REBOOT REQUIRED (abox update)"; fi
+    EOF
+    exit $rc
+
+# Run the self-test
+[group("cli")]
+verify:
+    limactl copy "{{project_dir}}/guest/selftest.sh" "{{name}}:/tmp/abox-selftest.sh"
+    limactl shell "{{name}}" sudo bash /tmp/abox-selftest.sh
+
+# Update agent CLIs
+update-agents:
+    limactl shell "{{name}}" sudo agentctl update
+
+# Update VM config, packages, agents (--recreate: new VM)
+[group("cli")]
+update *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    vm="{{name}}" self="{{source_file()}}"
+    case "{{flags}}" in "") recreate=false ;; --recreate) recreate=true ;; *) echo "usage: just update [--recreate]" >&2; exit 2 ;; esac
+    exists() { limactl list -q | grep -qx "$vm"; }
+    just --justfile "$self" validate
+    if $recreate && exists; then
+      echo "Recreating $vm deletes the VM including agent logins and all data outside /workspace."
+      read -r -p "Continue? [y/N] " answer || answer=
+      [[ $answer == [yY]* ]] || { echo "aborted"; exit 1; }
+      limactl delete --force "$vm"
+    fi
+    if ! exists; then
+      # A new VM is provisioned with the newest packages and agent CLIs.
+      just --justfile "$self" up
+      exit 0
+    fi
+    echo "== identities, policy include, git keys"
+    just --justfile "$self" identities
+    echo "== VM config (abox.yaml, guest/, box.env)"
+    just --justfile "$self" reconfigure
+    echo "== start, credentials"
+    [[ $(limactl list "$vm" --format '{{{{.Status}}') == Running ]] || just --justfile "$self" start
+    just --justfile "$self" creds
+    echo "== agents.conf"
+    # Lima writes it only once (overwrite: false); keep the previous file as backup.
+    if limactl shell "$vm" cat /etc/abox/agents.conf 2>/dev/null | cmp -s - "{{agents_conf}}"; then
+      echo "agents.conf is up to date"
+    else
+      limactl copy "{{agents_conf}}" "$vm:/tmp/abox-agents.conf"
+      limactl shell "$vm" sudo sh -c 'cp -p /etc/abox/agents.conf /etc/abox/agents.conf.abox-bak 2>/dev/null; install -m 644 -o root -g root /tmp/abox-agents.conf /etc/abox/agents.conf && rm -f /tmp/abox-agents.conf'
+      echo "agents.conf updated (previous: /etc/abox/agents.conf.abox-bak)"
+    fi
+    echo "== skills, instructions, mcp"
+    just --justfile "$self" skills-sync instructions-sync mcp-sync
+    echo "== packages (apt)"
+    limactl shell "$vm" sudo env DEBIAN_FRONTEND=noninteractive apt-get update -q
+    limactl shell "$vm" sudo env DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y -q \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+    limactl shell "$vm" sudo env DEBIAN_FRONTEND=noninteractive apt-get autoremove -y -q
+    echo "== extra tools (gh, rsvg-convert, drawio)"
+    limactl shell "$vm" sudo agentctl tools
+    echo "== agent CLIs (npm)"
+    limactl shell "$vm" sudo agentctl update
+    if limactl shell "$vm" test -f /var/run/reboot-required; then
+      echo "== restart (required by the package updates)"
+      limactl stop "$vm"
+      just --justfile "$self" start creds
+    fi
+    echo "box $vm is up to date"
+
+# Install the skills of SKILLS into the VM (also repairs missing links)
+skills-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    vm="{{name}}"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    python3 "{{skills_py}}" pack "$tmp/skills.tar" {{skills}} >/dev/null
+    # VMs created before skills existed get the new agentctl with `abox update`.
+    if ! limactl shell "$vm" agentctl skills hash >/dev/null 2>&1; then
+      echo "skills skipped: agentctl in $vm does not support skills yet (abox update --box $vm)" >&2
+      exit 0
+    fi
+    limactl shell "$vm" sudo agentctl skills sync <"$tmp/skills.tar"
+
+# Compare the skills in the VM with SKILLS
+[group("cli")]
+skills-diff:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    vm="{{name}}"
+    want=$(python3 "{{skills_py}}" hash {{skills}}) || exit 1
+    if ! have=$(limactl shell "$vm" agentctl skills hash 2>/dev/null); then
+      echo "agentctl in $vm does not support skills yet (abox update --box $vm)"
+      exit 1
+    fi
+    if [[ $have != "$want" ]]; then
+      echo "skills in $vm differ from SKILLS=\"{{skills}}\" or the skill files (abox up --box $vm)"
+      exit 1
+    fi
+    limactl shell "$vm" sudo agentctl skills list || { echo "skill links incomplete (abox up --box $vm)"; exit 1; }
+    echo "skills of $vm are up to date (${want:+{{skills}}}${want:-none})"
+
+# Project skills in the workspace (report only)
+[group("cli")]
+project-skills:
+    @python3 "{{skills_py}}" project "{{workspace_dir}}" "{{agent}}" {{skills}}
+
+# Skills: available for the box agent (* = in SKILLS), state in the VM, project skills
+[group("cli")]
+skills:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    vm="{{name}}" self="{{source_file()}}"
+    echo "skills for {{agent}} (* = SKILLS in {{box_env}}):"
+    python3 "{{skills_py}}" list --agent "{{agent}}" --selected {{skills}}
+    echo
+    if [[ $(limactl list "$vm" --format '{{{{.Status}}' 2>/dev/null) == Running ]]; then
+      just --justfile "$self" skills-diff 2>/dev/null || true
+    else
+      echo "VM $vm is not running: installed skills not checked"
+    fi
+    echo
+    just --justfile "$self" project-skills
+
+# Install the instructions of INSTRUCTIONS into the VM (also repairs a missing link)
+instructions-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    vm="{{name}}"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    python3 "{{instructions_py}}" render "$tmp/AGENTS.md" {{instructions}} >/dev/null
+    # VMs created before instructions existed get the new agentctl with `abox update`.
+    if ! limactl shell "$vm" agentctl instructions hash >/dev/null 2>&1; then
+      echo "instructions skipped: agentctl in $vm does not support instructions yet (abox update --box $vm)" >&2
+      exit 0
+    fi
+    limactl shell "$vm" sudo agentctl instructions sync <"$tmp/AGENTS.md"
+
+# Compare the instructions in the VM with INSTRUCTIONS
+[group("cli")]
+instructions-diff:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    vm="{{name}}"
+    want=$(python3 "{{instructions_py}}" hash {{instructions}}) || exit 1
+    if ! have=$(limactl shell "$vm" agentctl instructions hash 2>/dev/null); then
+      echo "agentctl in $vm does not support instructions yet (abox update --box $vm)"
+      exit 1
+    fi
+    if [[ $have != "$want" ]]; then
+      echo "instructions in $vm differ from INSTRUCTIONS=\"{{instructions}}\" or the instruction files (abox up --box $vm)"
+      exit 1
+    fi
+    limactl shell "$vm" sudo agentctl instructions list || { echo "instructions not in effect (see above)"; exit 1; }
+    label=${want:+{{instructions}}}
+    echo "instructions of $vm are up to date (${label:-none})"
+
+# Install the MCP servers of MCP_SERVERS into the VM (also repairs a missing link)
+mcp-sync:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    vm="{{name}}"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    python3 "{{mcp_py}}" render "$tmp/mcp.json" "{{agent}}" {{mcp_servers}} >/dev/null
+    # VMs created before MCP support get the new agentctl with `abox update`.
+    if ! limactl shell "$vm" agentctl mcp hash >/dev/null 2>&1; then
+      echo "mcp skipped: agentctl in $vm does not support mcp yet (abox update --box $vm)" >&2
+      exit 0
+    fi
+    limactl shell "$vm" sudo agentctl mcp sync "{{agent}}" <"$tmp/mcp.json"
+    [[ -z "{{mcp_servers}}" ]] || just --justfile "{{source_file()}}" mcp-check --warn
+
+# Compare the MCP servers in the VM with MCP_SERVERS
+[group("cli")]
+mcp-diff:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    vm="{{name}}"
+    want=$(python3 "{{mcp_py}}" hash "{{agent}}" {{mcp_servers}}) || exit 1
+    if ! have=$(limactl shell "$vm" agentctl mcp hash 2>/dev/null); then
+      echo "agentctl in $vm does not support mcp yet (abox update --box $vm)"
+      exit 1
+    fi
+    if [[ $have != "$want" ]]; then
+      echo "MCP servers in $vm differ from MCP_SERVERS=\"{{mcp_servers}}\" or the server files (abox up --box $vm)"
+      exit 1
+    fi
+    [[ -z $want ]] || limactl shell "$vm" sudo agentctl mcp list || { echo "MCP servers not in effect (see above)"; exit 1; }
+    label=${want:+{{mcp_servers}}}
+    echo "MCP servers of $vm are up to date (${label:-none})"
+
+# Check proxy rule and token of each MCP server for the box agent (--warn: report only, exit 0)
+[group("cli")]
+mcp-check *flags:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    client="{{name}}.{{agent}}" rc=0
+    case "{{flags}}" in "" | --warn) ;; *) echo "usage: just mcp-check [--warn]" >&2; exit 2 ;; esac
+    servers=$(python3 "{{mcp_py}}" urls {{mcp_servers}}) || exit 1
+    [[ -n $servers ]] || { echo "no MCP servers (MCP_SERVERS in {{box_env}})"; exit 0; }
+    creds=$(cd "{{root_dir}}/egress" && python3 proxy/credentialctl.py list 2>/dev/null || true)
+    body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"abox-check","version":"1"}}}'
+    while read -r server host url; do
+      out=$(just --justfile "{{egress_just}}" eval --client "$client" POST "$url" --json "$body" \
+        -H 'Content-Type: application/json' 2>&1 || true)
+      if grep -q '^request: allow' <<<"$out"; then
+        rule="allowed ($(sed -n 's/^request: allow *rule=\([^ ]*\).*/\1/p' <<<"$out"))"
+      else
+        rule="DENIED for $client (rule in {{boxes_dir}}/{{name}}/policy.yaml: abox policy --box {{name}})"
+        rc=1
+      fi
+      # credentialctl list: <host> <header kinds, comma separated> <grants, comma separated>
+      grants=$(awk -v h="$host" '$1 == h {for (i = 2; i <= NF; i++) if ($i !~ /^(authorization|cookie),?$/) printf "%s ", $i}' \
+        <<<"$creds" | tr -d ',')
+      if [[ " $grants " == *" $client "* ]]; then
+        token="token ok"
+      elif [[ $grants == *group:* ]]; then
+        token="token granted to groups: $grants"
+      else
+        grants=${grants% }
+        if [[ -n $grants ]]; then
+          token="NO TOKEN for $client: the profile of $host is granted to $grants (share it: cd egress && just credentials)"
+        else
+          token="NO TOKEN for $client (abox cred add --box {{name}})"
+        fi
+        rc=1
+      fi
+      echo "$server: $url: policy $rule, $token"
+    done <<<"$servers"
+    [[ "{{flags}}" == --warn ]] && exit 0
+    exit $rc
+
+# MCP servers: available (* = in MCP_SERVERS), state in the VM, proxy rules and tokens
+[group("cli")]
+mcp *flags:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    vm="{{name}}" self="{{source_file()}}"
+    if [[ "{{flags}}" == --show ]]; then
+      tmp=$(mktemp)
+      trap 'rm -f "$tmp"' EXIT
+      python3 "{{mcp_py}}" render "$tmp" "{{agent}}" {{mcp_servers}} >/dev/null && cat "$tmp"
+      exit
+    fi
+    echo "MCP servers (* = MCP_SERVERS in {{box_env}}):"
+    python3 "{{mcp_py}}" list --selected {{mcp_servers}}
+    echo
+    if [[ $(limactl list "$vm" --format '{{{{.Status}}' 2>/dev/null) == Running ]]; then
+      just --justfile "$self" mcp-diff 2>/dev/null || true
+    else
+      echo "VM $vm is not running: installed MCP servers not checked"
+    fi
+    if [[ -n "{{mcp_servers}}" ]]; then
+      echo
+      just --justfile "$self" mcp-check --warn
+    fi
+
+# Project instruction files in the workspace (report only)
+[group("cli")]
+project-instructions:
+    @python3 "{{instructions_py}}" project "{{workspace_dir}}" "{{agent}}"
+
+# Instructions: available (* = in INSTRUCTIONS), state in the VM, project files
+[group("cli")]
+instructions *flags:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    vm="{{name}}" self="{{source_file()}}"
+    if [[ "{{flags}}" == --show ]]; then
+      tmp=$(mktemp)
+      trap 'rm -f "$tmp"' EXIT
+      python3 "{{instructions_py}}" render "$tmp" {{instructions}} >/dev/null && cat "$tmp"
+      exit
+    fi
+    echo "instructions (* = INSTRUCTIONS in {{box_env}}):"
+    python3 "{{instructions_py}}" list --selected {{instructions}}
+    echo
+    if [[ $(limactl list "$vm" --format '{{{{.Status}}' 2>/dev/null) == Running ]]; then
+      just --justfile "$self" instructions-diff 2>/dev/null || true
+    else
+      echo "VM $vm is not running: installed instructions not checked"
+    fi
+    echo
+    just --justfile "$self" project-instructions
+
+# Provisioning log
+logs:
+    limactl shell "{{name}}" sudo tail -n 100 /var/log/cloud-init-output.log
+
+# Stop the VM
+[group("cli")]
+stop:
+    limactl stop "{{name}}"
+
+# Delete the VM only
+delete:
+    limactl delete --force "{{name}}"

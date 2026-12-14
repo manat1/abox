@@ -1,0 +1,146 @@
+# Egress policy for the agent VMs: entry point. The rules live in the files listed under `include`.
+#
+# Tool rules of abox: the security level of all boxes, part of the repository. Own rules of the operator
+# (hosts for research, company services, MCP lab) belong in $ABOX_HOME/policy/<name>.yaml, rules of one box in
+# $ABOX_HOME/boxes/<box>/policy.yaml (abox policy --box <box>); both are included below.
+#
+# Evaluation:
+#   * The rules below are evaluated first, then the included files in list order. Within a file, top to
+#     bottom. The FIRST matching rule decides (allow | deny | passthrough).
+#   * If no rule matches, default_action applies (keep it 'deny').
+#   * A rule matches if ALL given conditions match. Omitted conditions match everything.
+#   * clients/groups: rule applies if the authenticated VM is listed in `clients` OR is in one of `groups`
+#     (neither given = all authenticated VMs). Identities and groups live in $ABOX_STATE/clients/clients.yaml.
+#   * ports defaults to [80, 443]; use ports: "*" for any port.
+#
+# Includes (files in this directory, each with only `rules:`):
+#   - policy-x.yaml                                   rules apply as written
+#   - {file: policy-x.yaml, groups: [g1, g2]}         additionally only for clients in one of the groups
+#   - {file: policy-x.yaml, box: <box>}               additionally only for the identities of that box:
+#                                                     "<box>.<suffix>" (system, docker, <agent>, shell, vscode)
+#   - {file: ..., optional: true}                     a missing file is skipped (e.g. a new box without rules)
+#   - {dir: ../site}                                  every <name>.yaml in that directory, sorted, rules as written
+#                                                     (own rules, $ABOX_HOME/policy/; missing directory = none)
+#   - {boxes: ../boxes}                               <dir>/<box>/policy.yaml of every box, each with box: <box>
+#   The restriction cannot be widened by the file: a box file never grants anything to another box.
+#   Order: the global rules below come first, so an included file cannot override them (neither an allow
+#   nor a deny); it can only decide what the global rules leave open. Rule names must be unique across all files.
+#
+# Match conditions:
+#   hosts:       exact "api.github.com", "*.example.com" (subdomains only), glob "api-*.example.com", regex "~^...$"
+#   ports:       [443]
+#   schemes:     [https]
+#   methods:     [GET, POST]
+#   paths:       glob on the normalized path: "*" = one segment, "**" = any depth, "~regex" = regex
+#   path_regex:  regex (full match) on the normalized path
+#   query:       {param: <matcher>}   query_strict: true -> parameters not listed are rejected
+#   headers:     {name: <matcher>}    (case-insensitive name)
+#   json:        {json.path: <matcher>}   e.g. model, messages[*].role, tools[0].name, ["key.with.dots"]
+#
+# <matcher>: a scalar (= equals), a list (= in) or a mapping of operators which all must hold:
+#   equals, not_equals, in, not_in, regex (full match), not_regex (search), glob, prefix, contains,
+#   lt, lte, gt, gte, max_length, type (string|number|integer|boolean|null|object|array),
+#   present: true|false, optional: true (an absent value matches; otherwise absent = no match),
+#   match: all|any (how multiple values are combined, default: all)
+#
+# TLS passthrough (no inspection): only for endpoints with certificate pinning or mTLS. Passthrough rules
+# may only use clients/groups/hosts/ports, e.g. {name: x, groups: [g], match: {hosts: [pinned.example.com]},
+# action: passthrough}.
+#
+# upstream_tls_verify: false (rule level, default true): the proxy does not verify the upstream certificate
+# for HTTPS requests allowed by this rule (self-signed LAN devices). Only with action: allow and exact hosts;
+# no credential injection for these requests; logged as tls=noverify.
+#
+# Test rules without the proxy:  just eval --client mybox.copilot GET 'https://api.github.com/repos/x/y'
+# Changes (also to included files) are hot-reloaded; invalid files are rejected, the previous policy stays active.
+
+default_action: deny
+
+rules:
+  # Global guards: before every included file, so no file can override them.
+  - name: deny-destructive-methods
+    description: No VM may delete anything anywhere.
+    match:
+      methods: [DELETE]
+    action: deny
+
+  - name: deny-telemetry
+    description: No telemetry of agents and tools, for every identity (before any allow in the included files).
+    match:
+      hosts: [
+        "telemetry.*.githubcopilot.com",          # Copilot telemetry (business, individual, enterprise)
+        copilot-telemetry.githubusercontent.com,  # Copilot telemetry
+        statsig.anthropic.com                     # Claude Code telemetry and feature flags (Statsig)
+      ]
+      ports: "*"
+    action: deny
+
+  # ---------------------------------------------------------------- VM provisioning
+  - name: abox-system-packages
+    description: VM provisioning and updates (apt, NodeSource, Docker repo, npm -g).
+    groups: [abox-system]
+    match:
+      hosts: [deb.debian.org, deb.nodesource.com, download.docker.com, cli.github.com, registry.npmjs.org]
+      schemes: [https]
+      methods: [GET, HEAD]
+    action: allow
+
+  - name: abox-system-drawio
+    description: draw.io desktop .deb (agentctl tools) from the GitHub releases of jgraph/drawio-desktop.
+    groups: [abox-system]
+    match:
+      hosts: [github.com]
+      paths: ["/jgraph/drawio-desktop/releases/latest", "/jgraph/drawio-desktop/releases/tag/*",
+              "/jgraph/drawio-desktop/releases/download/**"]
+      schemes: [https]
+      methods: [GET, HEAD]
+    action: allow
+
+  - name: abox-system-drawio-assets
+    description: Release asset downloads of jgraph/drawio-desktop (redirect target, repository id 92443980).
+    groups: [abox-system]
+    match:
+      hosts: [release-assets.githubusercontent.com]
+      paths: ["/github-production-release-asset/92443980/**"]
+      schemes: [https]
+      methods: [GET, HEAD]
+    action: allow
+
+  - name: build-package-downloads
+    groups: [abox-system]
+    match:
+      hosts: [pypi.org, files.pythonhosted.org, registry.npmjs.org, proxy.golang.org, sum.golang.org]
+      schemes: [https]
+      methods: [GET, HEAD]
+    action: allow
+
+  # ---------------------------------------------------------------- all agents
+  - name: abox-package-registries
+    description: Read-only package downloads for all agents (npx, pip).
+    groups: [abox-agents]
+    match:
+      hosts: [
+        registry.npmjs.org,
+        pypi.org,
+        files.pythonhosted.org
+      ]
+      schemes: [https]
+      methods: [GET, HEAD]
+    action: allow
+
+include:
+  # Own rules of the operator: every $ABOX_HOME/policy/<name>.yaml (sorted by name), as written: they apply to
+  # every identity unless they name clients/groups. After the global rules above, before the boxes.
+  - {dir: ../site}
+  # Boxes: $ABOX_HOME/boxes/<box>/policy.yaml of every box, each restricted to the identities of its box (<box>.*).
+  - {boxes: ../boxes}
+  # Agents: rules for one agent type in all boxes (identities <box>.<agent>, VS Code sessions).
+  # pi has no model API of its own: it uses the Anthropic and Copilot rules (scope abox-pi added).
+  # The rules in these files have no own groups; the scope below decides who gets them.
+  - {file: policy-agent-claude.yaml, groups: [abox-claude, abox-pi]}
+  - {file: policy-agent-copilot.yaml, groups: [abox-copilot, abox-pi]}
+  - {file: policy-agent-pi.yaml, groups: [abox-pi]}
+  # Rootless Docker daemons of the boxes.
+  - {file: policy-docker.yaml, groups: [abox-docker]}
+  # MCP lab (MCP Inspector container, group abox-mcp-lab): no rules of its own here; the servers to explore are
+  # allowed in $ABOX_HOME/policy/ with groups: [abox-mcp-lab] (egress/README.md, MCP-Lab).

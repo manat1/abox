@@ -1,0 +1,120 @@
+# abox box: Debian 13 (trixie) microVM for coding agents.
+#
+# All egress goes through the abox egress proxy (../egress: mitmproxy with TLS interception). An nftables
+# firewall (owned by root) only allows the proxy. Agents run as the unprivileged user "agent",
+# each with its own proxy identity (see guest/agentctl).
+#
+# Use the Justfile instead of calling limactl directly (box definition: $ABOX_HOME/boxes/<name>/box.env):
+#   just up            identities + create + start + credentials (in box/, BOX=<box>)
+#   just run copilot   start an agent
+#
+# Manual: limactl create --name <box> --param EgressClient=<box>.system --param EgressToken=<token> --param AgentUID=$(id -u) abox.yaml
+
+minimumLimaVersion: 2.0.0
+
+base:
+- template:_images/debian-13
+
+vmType: vz
+cpus: 4
+memory: 6GiB
+disk: 40GiB
+
+param:
+  # Host gateway as seen from the guest; Lima maps it to the host's 127.0.0.1.
+  EgressProxyHost: 192.168.5.2
+  EgressProxyPort: "8888"
+  # Git SSH broker of the egress proxy (same host): one instance (port) per upstream.
+  # GitHosts: "host[=port] ...", entries without port use EgressGitPort,
+  # e.g. "gitlab.example.com=2223 github.com=2222". Set per box by `just create` from GIT_HOSTS in
+  # $ABOX_HOME/boxes/<box>/box.env (default: all brokers of $ABOX_HOME/git/brokers.conf). Empty = no git hosts.
+  EgressGitPort: "2223"
+  GitHosts: ""
+  # VM identity at the egress proxy (<box>.system, set by `just create`). Only used by root (apt, npm -g).
+  EgressClient: ""
+  EgressToken: ""
+  # The box agent (copilot | claude | pi, from AGENT in $ABOX_HOME/boxes/<name>/box.env). Only this agent and "shell"
+  # can be started and only its CLI is installed. Empty = all agents in agents.conf (boxes before abox).
+  Agent: ""
+  # Must match the host UID so that the agent user can write to the virtiofs workspace mount.
+  AgentUID: "501"
+  NodeMajor: "26"
+
+# The Lima admin user (has passwordless sudo) must not share the UID of the agent user.
+user:
+  uid: 1500
+
+# Only the workspace is shared (location set per box by `just create` from WORKSPACE in box.env). Never mount the home directory: it contains SSH keys, tokens
+# and the private keys of the egress CA.
+mounts:
+- location: "~/Workspace/agent-workspace"
+  mountPoint: /workspace
+  writable: true
+mountType: virtiofs
+
+containerd:
+  system: false
+  user: false
+
+ssh:
+  forwardAgent: false
+  loadDotSSHPubKeys: false
+
+# Do not inject the host proxy into the guest; that would bypass the egress proxy.
+propagateProxyEnv: false
+
+# Do not expose guest services on the host. Add explicit rules above the catch-all if needed.
+portForwards:
+- guestIP: 0.0.0.0
+  guestIPMustBeZero: false
+  guestPortRange: [1, 65535]
+  proto: any
+  ignore: true
+- guestPortRange: [1, 65535]
+  proto: any
+  ignore: true
+
+# Installed by cloud-init before any provisioning script, so that apt already works through the
+# intercepting proxy. Generate it with `just ca` in egress/. Placeholder: box/Justfile (_render) sets the
+# absolute path $ABOX_STATE/secrets/egress/pki/abox-egress-root-ca.crt; Lima reads it at every start.
+caCerts:
+  files:
+  - abox-egress-root-ca.crt
+
+provision:
+# 1. Earliest stage, every boot: proxy credentials, apt proxy, firewall rules, sysctls.
+- mode: boot
+  file: guest/boot.sh
+# 2. Before Lima installs its own dependencies: install nftables and activate the firewall.
+- mode: dependency
+  file: guest/firewall.sh
+# 3. Tools.
+- mode: data
+  path: /usr/local/bin/agentctl
+  file: guest/agentctl
+  permissions: 755
+- mode: data
+  path: /etc/abox/agents.conf
+  file: guest/agents.conf
+  overwrite: false
+- mode: system
+  file: guest/provision.sh
+
+probes:
+- mode: readiness
+  description: abox provisioning
+  script: |
+    #!/bin/bash
+    set -eu -o pipefail
+    if ! timeout 900s bash -c "until test -f /var/lib/abox/provisioned; do sleep 5; done"; then
+      echo >&2 "provisioning did not finish"
+      exit 1
+    fi
+  hint: |
+    See /var/log/cloud-init-output.log in the guest (limactl shell <box> sudo tail -50 /var/log/cloud-init-output.log).
+    Denied requests are visible in the egress proxy audit log (just logs in egress/).
+
+message: |
+  {{.Name}} is ready. Egress is restricted to the abox egress proxy.
+  Push agent credentials:  just creds   (in box/, BOX=<box>)
+  Start an agent:          just run copilot   (or: limactl shell {{.Name}} agentctl run copilot)

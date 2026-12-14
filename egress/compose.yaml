@@ -1,0 +1,136 @@
+# Check for updates:
+# curl -s "https://hub.docker.com/v2/repositories/mitmproxy/mitmproxy/tags?page_size=20&ordering=last_updated" | jq -r '.results[].name'
+# Fixed project name: independent of the directory (repository root abox/, this file in egress/).
+name: abox
+# Host paths: code from this repository (./proxy, ../policy), own configuration from ABOX_HOME, secrets and
+# runtime data from ABOX_STATE (both set by egress/Justfile, see box/abox_paths.py). Settings: $ABOX_HOME/egress.env
+# (passed with --env-file by the Justfile).
+
+x-mitmproxy-image: &mitmproxy-image docker.io/mitmproxy/mitmproxy:12.3.1
+# MCP lab (profile mcp-lab, `just lab`). Releases: https://github.com/modelcontextprotocol/inspector/releases
+x-mcp-inspector-image: &mcp-inspector-image ghcr.io/modelcontextprotocol/inspector:2.14.0
+
+# Log files in $ABOX_STATE/logs (<LOG_NAME>-YYYY-MM-DD.log, besides the container log). LOG_KEEP_DAYS=0 keeps all.
+# TZ: local time zone of the host as POSIX rule (set by the Justfile from /etc/localtime), else UTC.
+x-log-vars: &log-vars
+  TZ: ${ABOX_TZ:-UTC0}
+  LOG_DIR: /logs
+  LOG_KEEP_DAYS: ${LOG_KEEP_DAYS:-30}
+
+# Git brokers (git-broker-<name>, one per line of $ABOX_HOME/git/brokers.conf) are not defined here: the Justfile
+# generates them into $ABOX_STATE/compose.brokers.yaml (egress/git-broker/brokers.sh) and passes both files with -f.
+
+services:
+  egress-proxy:
+    image: *mitmproxy-image
+    # Run directly as the unprivileged image user (skips the gosu-based image entrypoint).
+    user: "1000:1000"
+    entrypoint: ["/bin/sh", "/config/proxy/entrypoint.sh"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # Empty = connect directly; otherwise e.g. http://host.containers.internal:3128 or http://proxy.example.com:8080
+      UPSTREAM_PROXY: ${UPSTREAM_PROXY-http://host.containers.internal:3128}
+      UPSTREAM_PROXY_AUTH: ${UPSTREAM_PROXY_AUTH:-}
+      # Upstream proxy unreachable at startup: "direct" = connect directly, "fail" = do not start.
+      UPSTREAM_PROXY_FALLBACK: ${UPSTREAM_PROXY_FALLBACK:-direct}
+      MAX_REQUEST_BODY: ${MAX_REQUEST_BODY:-10m}
+      LOG_QUERY_VALUES: ${LOG_QUERY_VALUES:-false}
+      PYTHONUNBUFFERED: "1"
+      LOG_NAME: egress-proxy
+      <<: *log-vars
+    ports:
+      - "${LISTEN_ADDR:-127.0.0.1}:${LISTEN_PORT:-8888}:8888"
+    volumes:
+      - ./proxy:/config/proxy:ro
+      # Directories, so that atomic file replacements are picked up by the hot reload.
+      # Tool rules of abox (policy.yaml, policy-agent-*, policy-docker); policy.yaml includes the two below.
+      - ../policy:/config/policy:ro
+      # Own rules of the operator ($ABOX_HOME/policy/*.yaml), included by policy.yaml as {dir: ../site}.
+      - ${ABOX_HOME:?set by egress/Justfile}/policy:/config/site:ro
+      # Box policies ($ABOX_HOME/boxes/<box>/policy.yaml), included by policy.yaml as {boxes: ../boxes}.
+      - ${ABOX_HOME:?set by egress/Justfile}/boxes:/config/boxes:ro
+      # Identities (token hashes, git SSH keys), written by policyctl.
+      - ${ABOX_STATE:?set by egress/Justfile}/clients:/config/clients:ro
+      - ${ABOX_STATE:?set by egress/Justfile}/credentials:/config/credentials:ro
+      - ${ABOX_STATE:?set by egress/Justfile}/secrets/egress/pki/mitmproxy:/config/pki:ro
+      # Corporate CAs for upstream TLS (*.pem, *.crt).
+      - ${ABOX_HOME:?set by egress/Justfile}/ca:/config/ca:ro
+      - ${ABOX_STATE:?set by egress/Justfile}/logs:/logs
+    # mcp-lab: internal network of the MCP lab; the proxy is the only way out of it.
+    networks: [egress, mcp-lab]
+
+  # ---------------------------------------------------------------- MCP lab (profile mcp-lab)
+  # MCP Inspector for exploring remote MCP servers and deriving policies (`just lab`, http://localhost:6274).
+  # Only on the internal network mcp-lab: its only peer is the egress proxy (identity mcp-lab.inspector,
+  # rules with groups: [abox-mcp-lab] in $ABOX_HOME/policy/). No DNS for outside names, no route to the internet or the host.
+  # Not started by `just start`; `just lab` / `just lab-stop`.
+  mcp-inspector:
+    image: *mcp-inspector-image
+    profiles: [mcp-lab]
+    init: true
+    entrypoint: ["/bin/sh", "/lab/entrypoint.sh"]
+    command: ["--web"]
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # The egress CA: the proxy intercepts TLS.
+      NODE_EXTRA_CA_CERTS: /config/ca/abox-egress-root-ca.crt
+      # Same port inside and outside (origin allow-list, sandbox URL), see the relay below.
+      CLIENT_PORT: ${MCP_LAB_PORT:-6274}
+      MCP_SANDBOX_PORT: ${MCP_LAB_SANDBOX_PORT:-6275}
+      # Secrets (OAuth tokens, headers entered in the UI) only in memory, never on the volume.
+      # Tokens for the servers are injected by the egress proxy anyway (just lab-cred).
+      MCP_INSPECTOR_SECRET_STORE: memory
+      TZ: ${ABOX_TZ:-UTC0}
+    volumes:
+      - ./mcp-lab:/lab:ro
+      - ${ABOX_STATE:?set by egress/Justfile}/secrets/egress/mcp-lab:/config/secrets:ro
+      - ${ABOX_STATE:?set by egress/Justfile}/secrets/egress/pki/abox-egress-root-ca.crt:/config/ca/abox-egress-root-ca.crt:ro
+      # Server list of the Inspector (mcp.json) survives restarts.
+      - mcp-lab-data:/home/node/.mcp-inspector
+    networks: [mcp-lab]
+
+  # Browser access to the Inspector: forwards the published ports (127.0.0.1 only) into the internal network.
+  # Docker publishes no ports of containers on internal networks, hence this relay (same image, mcp-lab/relay.mjs).
+  mcp-inspector-ui:
+    image: *mcp-inspector-image
+    profiles: [mcp-lab]
+    depends_on: [mcp-inspector]
+    init: true
+    entrypoint: ["node", "/lab/relay.mjs"]
+    command: []
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      RELAY: >-
+        ${MCP_LAB_PORT:-6274}:mcp-inspector:${MCP_LAB_PORT:-6274}
+        ${MCP_LAB_SANDBOX_PORT:-6275}:mcp-inspector:${MCP_LAB_SANDBOX_PORT:-6275}
+    healthcheck:
+      disable: true
+    ports:
+      - "127.0.0.1:${MCP_LAB_PORT:-6274}:${MCP_LAB_PORT:-6274}"
+      - "127.0.0.1:${MCP_LAB_SANDBOX_PORT:-6275}:${MCP_LAB_SANDBOX_PORT:-6275}"
+    volumes:
+      - ./mcp-lab:/lab:ro
+    # egress: a normal network, only needed for publishing the ports on the host.
+    networks: [egress, mcp-lab]
+
+networks:
+  egress: {}
+  # Internal: no gateway, no internet. Members: egress-proxy, mcp-inspector, mcp-inspector-ui (relay).
+  mcp-lab:
+    internal: true
+
+volumes:
+  mcp-lab-data: {}
