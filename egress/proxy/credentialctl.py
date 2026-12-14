@@ -38,7 +38,7 @@ class ProxyRestartError(RuntimeError):
 def _recreate_proxy() -> None:
     just = shutil.which("just")
     if just is None:
-        raise ProxyRestartError("`just` wurde nicht gefunden.")
+        raise ProxyRestartError("`just` not found.")
     try:
         # Output only on failure: the compose output says nothing useful otherwise.
         subprocess.run(
@@ -50,9 +50,9 @@ def _recreate_proxy() -> None:
         )
     except subprocess.CalledProcessError as e:
         tail = "\n".join(((e.stdout or "") + (e.stderr or "")).strip().splitlines()[-8:])
-        raise ProxyRestartError("`just recreate-proxy` ist fehlgeschlagen." + (f"\n{tail}" if tail else "")) from None
+        raise ProxyRestartError("`just recreate-proxy` failed." + (f"\n{tail}" if tail else "")) from None
     except OSError:
-        raise ProxyRestartError("`just recreate-proxy` ist fehlgeschlagen.") from None
+        raise ProxyRestartError("`just recreate-proxy` failed.") from None
 
 
 def _clean(text: str) -> str:
@@ -222,15 +222,15 @@ def _parse_curl(text: str) -> tuple[str, dict[str, str]]:
 def _parse_names(value: str, label: str) -> list[str]:
     names = [item.strip() for item in value.split(",") if item.strip()]
     if any(not _NAME_RE.fullmatch(item) for item in names):
-        raise ValueError(f"{label}: Namen dürfen Buchstaben, Ziffern, Punkt, Unterstrich und Bindestrich enthalten.")
+        raise ValueError(f"{label}: names may contain letters, digits, dot, underscore and hyphen.")
     if len(names) != len(set(names)):
-        raise ValueError(f"{label}: doppelte Namen sind nicht erlaubt.")
+        raise ValueError(f"{label}: duplicate names are not allowed.")
     return names
 
 
 def _read_paste() -> str:
     if not sys.stdin.isatty():
-        raise ValueError("Bitte in einem interaktiven Terminal starten (abox cred add --box <box>).")
+        raise ValueError("Needs an interactive terminal (abox cred add --box <box>).")
     print("  paste the cURL or token (hidden; ends after the last line without \\, or a line END)")
     import termios
 
@@ -244,7 +244,7 @@ def _read_paste() -> str:
         while True:
             line = sys.stdin.readline()
             if line == "":
-                raise ValueError("Eingabe wurde vor END beendet.")
+                raise ValueError("Input ended before END.")
             line = line.rstrip("\r\n")
             if line == "END":
                 break
@@ -301,18 +301,18 @@ def _key(prompt: str, allowed: set[str]) -> str:
 
 def _read_request() -> str:
     if shutil.which("pbpaste"):
-        choice = input("cURL oder Token: 1) Zwischenablage lesen (empfohlen, wird geleert)  2) Hier einfügen [1]: ").strip() or "1"
+        choice = input("cURL or token: 1) read clipboard (recommended, gets cleared)  2) paste here [1]: ").strip() or "1"
         if choice == "1":
             return _read_clipboard()
         if choice == "2":
             return _read_paste()
-        raise ValueError("Bitte 1 oder 2 eingeben.")
+        raise ValueError("Enter 1 or 2.")
     return _read_paste()
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
     if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise ValueError(f"Ungültiges Secret-Ziel: {path.name}")
+        raise ValueError(f"Invalid secret target: {path.name}")
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         os.fchmod(fd, 0o600)
@@ -338,22 +338,22 @@ def _load_profiles(directory: Path) -> dict:
 
 def save_profile(directory: Path, host: str, clients: list[str], groups: list[str], values: dict[str, str]) -> None:
     if not credentials.HOST_RE.fullmatch(host) or credentials.normalize_host(host) != host:
-        raise ValueError("Credential-Profile benötigen einen exakten, normalisierten Hostnamen.")
+        raise ValueError("Credential profiles need an exact, normalized host name.")
     if not clients and not groups:
         raise ValueError("Mindestens eine Client-ID oder Gruppe muss freigegeben werden.")
     if any(not _NAME_RE.fullmatch(name) for name in [*clients, *groups]):
-        raise ValueError("Ungültige Client-ID oder Gruppe.")
+        raise ValueError("Invalid client ID or group.")
     if not values or set(values) - _HEADERS:
-        raise ValueError("Es dürfen nur Authorization- und Cookie-Header gespeichert werden.")
+        raise ValueError("Only Authorization and Cookie headers can be stored.")
     if any(
         not value or len(value.encode("utf-8")) > 16_384
         or any(ord(char) < 32 or ord(char) == 127 for char in value)
         for value in values.values()
     ):
-        raise ValueError("Credential-Werte müssen einzeilig und höchstens 16384 Bytes lang sein.")
+        raise ValueError("Credential values must be a single line of at most 16384 bytes.")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.is_symlink() or not directory.is_dir():
-        raise ValueError("Credential-Verzeichnis muss ein echtes Verzeichnis sein.")
+        raise ValueError("The credential directory must be a real directory.")
     os.chmod(directory, 0o700)
     config = directory / "credentials.json"
     profiles = _load_profiles(directory)
@@ -375,7 +375,7 @@ def remove_profile(directory: Path, host: str) -> None:
     profiles = _load_profiles(directory)
     profile = profiles.pop(host, None)
     if profile is None:
-        raise ValueError(f"Kein Credential-Profil für {host!r} gefunden.")
+        raise ValueError(f"No credential profile found for {host!r}.")
     _atomic_write(config, (json.dumps({"profiles": profiles}, indent=2, sort_keys=True) + "\n").encode())
     for header in profile["headers"]:
         path = directory / f"{host}-{header}-credential"
@@ -397,35 +397,35 @@ def box_profiles(directory: Path, box: str) -> dict:
 
 def _save_interactive(directory: Path, box: str | None = None, box_clients: list[str] | None = None) -> None:
     text = _read_request()
-    host, values, token = _parse_secret(text, lambda: input("Token erkannt. Host oder URL dafür: "))
+    host, values, token = _parse_secret(text, lambda: input("Token detected. Host or URL for it: "))
     del text
     profiles = _load_profiles(directory)
     current = profiles.get(host, {})
     print(f"Host: {host}")
-    print(f"Gefundene Header: {', '.join(sorted(values))}" + (" (aus Token)" if token else ""))
+    print(f"Headers found: {', '.join(sorted(values))}" + (" (from token)" if token else ""))
     if box is not None:
         # Box mode: granted to the given identities of the box, no free choice of clients/groups.
         if current and not owned_by(current, box):
-            raise ValueError(f"{host} hat bereits ein Credential-Profil, das nicht (nur) zur Box {box} gehört.")
+            raise ValueError(f"{host} already has a credential profile that does not belong (only) to box {box}.")
         clients = list(box_clients or [])
         if not clients or any(not c.startswith(box + ".") for c in clients):
-            raise ValueError(f"Freigabe nur für Identitäten der Box {box} (<box>.<name>).")
-        print(f"Freigabe: {', '.join(clients)}")
+            raise ValueError(f"Only identities of box {box} can be granted (<box>.<name>).")
+        print(f"Granted to: {', '.join(clients)}")
         _confirm_and_save(directory, host, clients, [], values, bool(current))
         return
     if current:
-        print(f"Aktuelle Freigabe: Clients {current['clients'] or '—'}, Gruppen {current['groups'] or '—'}")
+        print(f"Currently granted to: clients {current['clients'] or '—'}, groups {current['groups'] or '—'}")
     default_clients = ",".join(current.get("clients", []))
     default_groups = ",".join(current.get("groups", []))
-    client_input = input(f"Freigegebene Client-IDs [{default_clients}] (- zum Leeren): ").strip()
-    group_input = input(f"Freigegebene Gruppen [{default_groups}] (- zum Leeren): ").strip()
+    client_input = input(f"Granted client IDs [{default_clients}] (- to clear): ").strip()
+    group_input = input(f"Granted groups [{default_groups}] (- to clear): ").strip()
     clients = _parse_names(
         default_clients if not client_input else ("" if client_input == "-" else client_input),
-        "Client-IDs",
+        "Client IDs",
     )
     groups = _parse_names(
         default_groups if not group_input else ("" if group_input == "-" else group_input),
-        "Gruppen",
+        "Groups",
     )
     if not clients and not groups:
         raise ValueError("Mindestens eine Client-ID oder Gruppe muss freigegeben werden.")
@@ -434,20 +434,20 @@ def _save_interactive(directory: Path, box: str | None = None, box_clients: list
 
 def _confirm_and_save(directory: Path, host: str, clients: list[str], groups: list[str], values: dict[str, str],
                       replace: bool) -> None:
-    prompt = "Gespeicherte Werte ersetzen" if replace else "Credentials speichern"
-    if input(f"{prompt} für {host}? [y/N]: ").strip().lower() not in {"y", "yes", "j", "ja"}:
-        print("Abgebrochen; gespeicherte Credentials blieben unverändert.")
+    prompt = "Replace stored values" if replace else "Save credentials"
+    if input(f"{prompt} for {host}? [y/N]: ").strip().lower() not in {"y", "yes"}:
+        print("Cancelled; stored credentials are unchanged.")
         return
     save_profile(directory, host, clients, groups, values)
     try:
         _recreate_proxy()
     except ProxyRestartError as e:
         raise ProxyRestartError(
-            f"Credentials für {host} wurden gespeichert, aber der Proxy konnte nicht neu gestartet werden: "
-            f"{e} Bitte `just recreate-proxy` erneut ausführen."
+            f"Credentials for {host} were saved, but the proxy could not be restarted: "
+            f"{e} Run `just recreate-proxy` again."
         ) from None
-    print(f"Credentials für {host} lokal gespeichert (Dateirechte 600).")
-    print("Der egress-proxy wurde neu gestartet.")
+    print(f"Credentials for {host} saved locally (file mode 600).")
+    print("egress-proxy restarted.")
 
 
 class _Style:
@@ -538,32 +538,32 @@ def box_session(directory: Path, box: str, clients: list[str]) -> None:
 
 def _remove(directory: Path, host: str, box: str | None) -> None:
     if box is not None and host not in box_profiles(directory, box):
-        raise ValueError(f"Kein Credential-Profil der Box {box} für {host!r}.")
+        raise ValueError(f"No credential profile of box {box} for {host!r}.")
     remove_profile(directory, host)
     try:
         _recreate_proxy()
     except ProxyRestartError as e:
         raise ProxyRestartError(
-            f"Credential-Profil für {host} wurde entfernt, aber der Proxy konnte nicht neu "
-            f"gestartet werden: {e} Bitte `just recreate-proxy` erneut ausführen."
+            f"Credential profile for {host} was removed, but the proxy could not be "
+            f"restarted: {e} Run `just recreate-proxy` again."
         ) from None
-    print(f"Credential-Profil für {host} entfernt; egress-proxy neu gestartet.")
+    print(f"Credential profile for {host} removed; egress-proxy restarted.")
 
 
 def _list(directory: Path, box: str | None) -> None:
     profiles = box_profiles(directory, box) if box is not None else _load_profiles(directory)
     if not profiles:
-        print("keine Credential-Profile" + (f" der Box {box}" if box else ""))
+        print("no credential profiles" + (f" of box {box}" if box else ""))
         return
     for host, p in sorted(profiles.items()):
         grants = ", ".join([*p.get("clients", []), *(f"group:{g}" for g in p.get("groups", []))])
         print(f"{host:<40} {', '.join(p.get('headers', [])):<22} {grants}")
 
 
-USAGE = """Verwendung:
-  credentialctl.py                                   interaktiv (Clients/Gruppen frei wählbar)
-  credentialctl.py add --box <box> --clients <c,…>   aus cURL, nur für Identitäten der Box
-  credentialctl.py list [--box <box>]                Profile (Hosts, Header-Arten, Freigaben; keine Werte)
+USAGE = """Usage:
+  credentialctl.py                                   interactive (any clients/groups)
+  credentialctl.py add --box <box> --clients <c,…>   from cURL or token, only for identities of the box
+  credentialctl.py list [--box <box>]                profiles (hosts, header kinds, grants; no values)
   credentialctl.py remove <host> [--box <box>]"""
 
 
@@ -579,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
                 v = args.pop(0)
                 if a == "--box":
                     if not _NAME_RE.fullmatch(v):
-                        raise ValueError(f"Ungültiger Box-Name {v!r}.")
+                        raise ValueError(f"Invalid box name {v!r}.")
                     box = v
                 else:
                     clients = _parse_names(v, "Clients")
@@ -599,14 +599,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         while True:
             _save_interactive(DEFAULT_DIR)
-            if input("Weiteres Profil bearbeiten? [y/N]: ").strip().lower() not in {"y", "yes", "j", "ja"}:
+            if input("Edit another profile? [y/N]: ").strip().lower() not in {"y", "yes"}:
                 break
         return 0
     except ProxyRestartError as e:
-        print(f"Fehler: {e}", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr)
         return 1
     except (OSError, ValueError) as e:
-        print(f"Fehler: {e}", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print()
