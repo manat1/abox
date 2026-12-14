@@ -42,8 +42,7 @@ These rules apply to every task. Box-specific rules may follow below.
 
 ## Communication
 
-- Talk to me in German, Swiss spelling ("ss", never "ß"). Code, comments, identifiers and commit messages
-  are in English.
+- Answer in the language I write in. Code, comments, identifiers and commit messages are in English.
 - Be concise: result first, then details. Do not summarize what I just wrote.
 - Name concrete locations: paths and lines (`path/file.py:42`), so that I can jump there.
 
