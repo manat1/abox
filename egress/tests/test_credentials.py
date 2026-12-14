@@ -135,7 +135,7 @@ def test_recreate_proxy_reports_failure(monkeypatch):
         fail_run,
     )
 
-    with pytest.raises(credentialctl.ProxyRestartError, match="recreate-proxy.*fehlgeschlagen"):
+    with pytest.raises(credentialctl.ProxyRestartError, match="recreate-proxy.*failed"):
         credentialctl._recreate_proxy()
 
 
@@ -184,7 +184,7 @@ def test_box_save_and_remove(monkeypatch, tmp_path):
     monkeypatch.setattr(credentialctl, "_recreate_proxy", lambda: None)
     credentialctl._save_interactive(tmp_path, "box1", ["box1.claude"])
     assert credentialctl.box_profiles(tmp_path, "box1")["api.example.com"]["clients"] == ["box1.claude"]
-    with pytest.raises(ValueError, match="Box box2"):
+    with pytest.raises(ValueError, match="of box box2"):
         credentialctl._remove(tmp_path, "api.example.com", "box2")
     credentialctl._remove(tmp_path, "api.example.com", "box1")
     assert credentialctl.box_profiles(tmp_path, "box1") == {}
