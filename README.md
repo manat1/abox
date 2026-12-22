@@ -405,9 +405,11 @@ Reach services of a box (e.g. a dev server) from the Mac:
 ```sh
 abox tunnel --box mybox                             # ports from TUNNEL_PORTS
 abox tunnel --box mybox --port 3000 --port 8000:80  # or as arguments
+sudo abox tunnel --box mybox                        # host ports below 1024 (e.g. 80) need root
 ```
 
-The tunnel binds only `127.0.0.1` on the host and runs until Ctrl-C. It works host → box only.
+The tunnel binds only `127.0.0.1` on the host and runs until Ctrl-C. It works host → box only. Under `sudo`
+only `ssh` runs as root; `tunnel` is the only command that accepts `sudo`.
 
 ## 5. Agent configuration
 

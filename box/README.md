@@ -181,6 +181,7 @@ with `abox run …`.
 ```sh
 abox tunnel --box <box>                             # ports from TUNNEL_PORTS in box.env
 abox tunnel --box <box> --port 3000 --port 8000:80  # or as arguments: <port> or <host-port>:<box-port>
+sudo abox tunnel --box <box>                        # host ports below 1024 (e.g. 80)
 ```
 
 The tunnel is an SSH connection as `agent` (host `abox-<box>`, like VS Code) with local forwarding:
@@ -191,6 +192,11 @@ target `localhost` and tries `127.0.0.1` and `::1`. The service may therefore li
 (e.g. 8888 by the egress proxy or the listen ports of the git brokers), the tunnel stops with a message
 (`ExitOnForwardFailure`). Lima's `portForwards` stay blocked; the direction is host → box only, the box reaches
 nothing on the host through the tunnel.
+
+Host ports below 1024 can only be bound by root (also on `127.0.0.1` under macOS), hence `sudo abox tunnel`.
+Then proxy, box and SSH access are still prepared as the invoking user (`$SUDO_USER`, their `$ABOX_HOME` and
+`$ABOX_STATE`), so no file there becomes root's; only the `ssh` of the tunnel runs as root, with the user's
+`ssh_config` and login key. All other commands refuse `sudo`.
 
 ## Security model
 

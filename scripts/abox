@@ -35,7 +35,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-REPO = Path(os.environ.get("ABOX_DIR") or Path(__file__).resolve().parent.parent)
+# Under sudo (only `abox tunnel`, for host ports below 1024): the invoking user's paths, not root's.
+SUDO_USER = os.environ.get("SUDO_USER", "") if os.geteuid() == 0 else ""
+if SUDO_USER == "root":
+    SUDO_USER = ""
+if SUDO_USER:
+    import pwd
+    os.environ["HOME"] = pwd.getpwnam(SUDO_USER).pw_dir
+
+REPO =Path(os.environ.get("ABOX_DIR") or Path(__file__).resolve().parent.parent)
 CORE = REPO / "scripts" / "abox-core"
 ABOX_HOME = Path(os.environ.get("ABOX_HOME") or Path.home() / ".config" / "abox")
 ABOX_STATE = Path(os.environ.get("ABOX_STATE") or Path.home() / ".local" / "state" / "abox")
@@ -169,7 +177,7 @@ Sets up the SSH access if needed (adds an Include to ~/.ssh/config, with backup)
     Command("tunnel", "box", "[--port <port>]...", "box ports on localhost (until Ctrl-C)",
             """Forwards localhost:<port> of the host to localhost:<port> in the box (SSH as agent, host abox-<box>), until
 Ctrl-C. Services in the box may listen on localhost, 127.0.0.1, ::1 or 0.0.0.0. Only the host's 127.0.0.1
-is bound.
+is bound. Host ports below 1024 need root: sudo abox tunnel (only ssh runs as root).
   --port <port>        <port> or <host port>:<box port>, repeatable;
                        default: TUNNEL_PORTS in $ABOX_HOME/boxes/<box>/box.env""",
             lambda a, b, r: ["tunnel", b, *a.port],
@@ -758,6 +766,9 @@ def main(argv: list) -> int:
             else:
                 target, argv = argv[1], argv[2:]
             check_box(target)
+        if SUDO_USER and (not argv or ALIASES.get(argv[0], argv[0]) != "tunnel"):
+            # Files abox writes (state, Compose files, keys) would belong to root.
+            raise UsageError("run abox without sudo; only 'tunnel' takes sudo (host ports below 1024)")
         if not argv:
             return Repl(target).loop()
         if argv[0] in ("help", "-h", "--help"):

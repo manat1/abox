@@ -151,13 +151,20 @@ cmd_tunnel() {
     boxport=${spec#*:} hostport=${spec%%:*}
     ((hostport >= 1 && hostport <= 65535 && boxport >= 1 && boxport <= 65535)) || bad "port out of range in '$spec'"
     ((hostport != ssh_port)) || bad "host port $hostport is the SSH port of the box"
+    ((hostport >= 1024 || EUID == 0)) || bad "host port $hostport is below 1024 and needs root: sudo abox tunnel --box $box"
     [[ $seen != *" $hostport "* ]] || bad "host port $hostport given twice"
     seen+="$hostport "
     # Target "localhost": sshd in the box resolves it and tries 127.0.0.1 and ::1 (Node/Vite may bind ::1 only).
     forwards+=(-L "127.0.0.1:$hostport:localhost:$boxport")
   done
-  ensure_box "$box"
-  ensure_ssh "$box"
+  if ((EUID == 0)) && [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
+    # sudo abox tunnel: proxy, box and SSH access as the user (their files stay theirs); only ssh runs as root.
+    sudo -u "$SUDO_USER" env PATH="$PATH" HOME="$HOME" ABOX_HOME="$ABOX_HOME" ABOX_STATE="$ABOX_STATE" \
+      ABOX_DIR="$abox_dir" "$abox_dir/scripts/abox-core" _ensure-ssh "$box"
+  else
+    ensure_box "$box"
+    ensure_ssh "$box"
+  fi
   for spec in "$@"; do
     printf 'localhost:%s -> box %s localhost:%s\n' "${spec%%:*}" "$box" "${spec#*:}"
   done
@@ -513,6 +520,8 @@ case $command in
   proxy-status) cmd_proxy_status "$@" ;;
   proxy-setup) cmd_proxy_setup "$@" ;;
   proxy-update) cmd_proxy_update "$@" ;;
+  # Preparation of `sudo abox tunnel`, run as the user (cmd_tunnel).
+  _ensure-ssh) box_env "${1:-}" >/dev/null; ensure_box "$1"; ensure_ssh "$1" ;;
   # Helpers for the completion (scripts/abox).
   _boxes) boxes ;;
   _workspace) box_var "${1:-}" WORKSPACE; echo ;;
